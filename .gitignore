@@ -1,0 +1,17 @@
+.env
+__pycache__/
+*.pyc
+*.pyo
+venv/
+.venv/
+node_modules/
+*.egg-info/
+dist/
+build/
+outputs/
+temp_audio/
+*.mp4
+*.wav
+*.mp3
+!assets/avatar.mp4
+!assets/avatar.png

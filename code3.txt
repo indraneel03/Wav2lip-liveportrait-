@@ -1,0 +1,1652 @@
+"""
+lipsync_service.py — Fused Wav2Lip + LivePortrait Pipeline
+==========================================================
+
+Pipeline (single GPU — RTX 3080):
+
+    GPU:   [Render B0 ~90ms][Render B1 ~90ms][Render B2] ...
+    CPU:              [Mux B0 ~200ms]  [Mux B1 ~200ms]  ...
+    Browser:                    [chunk_000]─[chunk_001]─ ...
+
+Design rules:
+  1. GPU renders ONE batch at a time (no memory contention)
+  2. CPU encodes previous batch simultaneously (FFmpeg)
+  3. Queue(maxsize=2) between GPU and CPU (back-pressure)
+  4. batch_size=10, FPS=25, chunk ≈ 400ms
+  5. Only lips change — avatar body/hands stay from source video
+
+Fusion formula per frame:
+  1. Wav2Lip: face_crop → mask lower half → model(mel, masked) → lip prediction
+  2. Paste lip prediction back onto full avatar frame
+  3. Warp frame through LivePortrait crop space (M_o2c)
+  4. LivePortrait: extract driving kp → relative motion → warp_decode → paste_back
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import uuid
+import warnings
+from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+import soundfile as sf
+import torch
+import torchaudio
+from scipy import signal
+
+from config import (
+    AVATAR_VIDEO_PATH,
+    LIVEPORTRAIT_DIR,
+    OUTPUTS_DIR,
+    TEMP_AUDIO_DIR,
+    WAV2LIP_CHECKPOINT,
+    WAV2LIP_DIR,
+)
+
+# ── Add model source dirs to path ────────────────────────────────────────────
+for _d in (WAV2LIP_DIR, LIVEPORTRAIT_DIR):
+    if _d not in sys.path:
+        sys.path.append(_d)
+
+from models import Wav2Lip as _W2LModel                   # type: ignore[import]
+import face_detection                                      # type: ignore[import]
+from src.config.crop_config import CropConfig              # type: ignore[import]
+from src.config.inference_config import InferenceConfig    # type: ignore[import]
+from src.live_portrait_wrapper import LivePortraitWrapper  # type: ignore[import]
+from src.utils.camera import get_rotation_matrix           # type: ignore[import]
+from src.utils.crop import paste_back, prepare_paste_back  # type: ignore[import]
+from src.utils.cropper import Cropper                      # type: ignore[import]
+from src.utils.io import resize_to_limit                   # type: ignore[import]
+
+log = logging.getLogger(__name__)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CONSTANTS
+# ─────────────────────────────────────────────────────────────────────────────
+
+FPS          = 25.0
+BATCH_FRAMES = 20          # 20 frames ≈ 800ms per chunk
+
+# Wav2Lip mel params
+W2L_SR       = 16_000
+W2L_HOP      = 200
+W2L_WIN      = 800
+W2L_NFFT     = 800
+W2L_NMELS    = 80
+W2L_FMIN     = 55
+W2L_FMAX     = 7_600
+W2L_REF_DB   = 20.0
+W2L_MIN_DB   = -100.0
+W2L_PREEMPH  = 0.97
+W2L_MAXABS   = 4.0
+W2L_FACE_SZ  = 96
+W2L_MEL_STEP = 16
+MEL_PER_FRAME = (W2L_SR / W2L_HOP) / FPS  # 3.2
+
+# LivePortrait
+LP_SIZE      = 256
+
+# PCM format (24kHz int16)
+PCM_SR       = 24_000
+PCM_BPS      = 2
+
+# Idle clip
+IDLE_CLIP    = os.path.join(OUTPUTS_DIR, "_idle_loop.mp4")
+IDLE_DUR_S   = 2.0
+MIN_PCM_BYTES = PCM_SR * PCM_BPS // 2
+
+# Windows FFmpeg subprocess flags
+_WIN_FLAGS = (
+    subprocess.CREATE_NO_WINDOW   # type: ignore[attr-defined]
+    if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+)
+
+# Thread pool for paste_back operations
+_PASTE_POOL = ThreadPoolExecutor(max_workers=8)
+
+# CUDA optimizations
+if torch.cuda.is_available():
+    torch.backends.cudnn.benchmark = True
+    torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        torch.set_float32_matmul_precision("high")
+    except AttributeError:
+        pass
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# STREAMING PCM BUFFER
+# ─────────────────────────────────────────────────────────────────────────────
+
+class StreamingPCMBuffer:
+    """Thread-safe accumulator for 24kHz int16 PCM from OpenAI TTS."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._buf  = bytearray()
+        self._done = False
+        self._ev   = threading.Event()
+
+    def write(self, data: bytes) -> None:
+        with self._lock:
+            self._buf.extend(data)
+        self._ev.set()
+
+    def mark_done(self) -> None:
+        with self._lock:
+            self._done = True
+        self._ev.set()
+
+    def read_all(self) -> bytes:
+        with self._lock:
+            return bytes(self._buf)
+
+    def is_done(self) -> bool:
+        with self._lock:
+            return self._done
+
+    def wait(self, timeout: float = 0.02) -> None:
+        self._ev.wait(timeout)
+        self._ev.clear()
+
+    @property
+    def nbytes(self) -> int:
+        with self._lock:
+            return len(self._buf)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GLOBAL MODEL STATE
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Wav2Lip
+_w2l:        Optional[_W2LModel]              = None
+_avatar:     Optional[np.ndarray]             = None
+_fcoords:    Optional[Tuple[int,int,int,int]] = None
+
+# LivePortrait
+_lp_wrap:    Optional[LivePortraitWrapper]    = None
+_lp_crop:    Optional[Cropper]                = None
+_lp_cfg:     Optional[InferenceConfig]        = None
+_lp_ccfg:    Optional[CropConfig]             = None
+_lp_fs:      Optional[torch.Tensor]           = None
+_lp_xs:      Optional[torch.Tensor]           = None
+_lp_xsi:     Optional[Dict[str, Any]]         = None
+_lp_Rs:      Optional[torch.Tensor]           = None
+_lp_src:     Optional[np.ndarray]             = None
+_lp_ci:      Optional[Dict[str, Any]]         = None
+_lp_mask:    Optional[np.ndarray]             = None
+_lp_xcs:     Optional[torch.Tensor]           = None
+
+# Mel spectrogram transform
+_mel_tf:     Optional[torchaudio.transforms.MelSpectrogram] = None
+
+# Cached device info
+_dev:        Optional[torch.device] = None
+_fp16:       bool                   = False
+
+# Cached face crop (identical every batch)
+_face_cached: Optional[np.ndarray] = None
+_face_y1 = _face_y2 = _face_x1 = _face_x2 = 0
+_face_fh = _face_fw = 0
+
+# Per-request reference pose
+_ref_Rd0:    Optional[torch.Tensor]   = None
+_ref_xd0:    Optional[Dict[str, Any]] = None
+_ref_lock  = threading.Lock()
+_load_lock = threading.Lock()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PRELOAD
+# ─────────────────────────────────────────────────────────────────────────────
+
+def preload_models() -> None:
+    """Load Wav2Lip + LivePortrait models, cache tensors, build idle clip."""
+    with _load_lock:
+        if _is_ready():
+            return
+        log.info("[LipSync] Loading models ...")
+        _init_mel()
+        _load_wav2lip()
+        _load_liveportrait()
+        _warmup()
+        _build_idle_clip()
+        log.info("[LipSync] Ready. BATCH=%d frames (%.0fms/chunk)",
+                 BATCH_FRAMES, BATCH_FRAMES / FPS * 1000)
+
+
+def _is_ready() -> bool:
+    return all(x is not None for x in (_w2l, _avatar, _lp_wrap, _lp_fs, _lp_xsi))
+
+
+def get_preload_status() -> Dict[str, Any]:
+    return {
+        "wav2lip_loaded":      _w2l     is not None,
+        "liveportrait_loaded": _lp_wrap is not None,
+        "avatar_cached":       _lp_fs   is not None,
+        "idle_clip_ready":     os.path.exists(IDLE_CLIP),
+        "ready":               _is_ready(),
+    }
+
+
+def get_idle_clip_path() -> Optional[str]:
+    return IDLE_CLIP if os.path.exists(IDLE_CLIP) else None
+
+
+# ── Mel Spectrogram ──────────────────────────────────────────────────────────
+
+def _init_mel() -> None:
+    global _mel_tf
+    _mel_tf = torchaudio.transforms.MelSpectrogram(
+        sample_rate=W2L_SR, n_fft=W2L_NFFT,
+        win_length=W2L_WIN, hop_length=W2L_HOP,
+        f_min=W2L_FMIN, f_max=W2L_FMAX,
+        n_mels=W2L_NMELS, power=1.0,
+        center=True, norm="slaney", mel_scale="slaney",
+    )
+    log.info("[W2L] MelSpectrogram ready.")
+
+
+# ── Wav2Lip ──────────────────────────────────────────────────────────────────
+
+def _load_wav2lip() -> None:
+    global _w2l, _avatar, _fcoords
+    global _dev, _fp16
+    global _face_cached, _face_y1, _face_y2, _face_x1, _face_x2, _face_fh, _face_fw
+
+    dev_str = "cuda" if torch.cuda.is_available() else "cpu"
+    m = _W2LModel()
+    ck = _load_ckpt(WAV2LIP_CHECKPOINT, dev_str)
+    st = {k.replace("module.", ""): v
+          for k, v in (ck if isinstance(ck, dict) else ck.state_dict()).items()
+          if isinstance(k, str)}
+    m.load_state_dict(st)
+    # Keep Wav2Lip in FP32 — it was never trained in FP16 and
+    # half-precision ruins batch-norm stats / small conv weights,
+    # producing blurry/incorrect mouth shapes.
+    _w2l = m.to(dev_str).eval()
+
+    # Cache device/fp16 flags
+    _dev  = next(_w2l.parameters()).device
+    _fp16 = next(_w2l.parameters()).dtype == torch.float16
+
+    # Read avatar first frame
+    cap = cv2.VideoCapture(AVATAR_VIDEO_PATH)
+    ok, fr = cap.read()
+    cap.release()
+    if not ok or fr is None:
+        raise RuntimeError(f"Cannot read avatar: {AVATAR_VIDEO_PATH}")
+    _avatar = fr
+    
+    # Detect face region
+    fd = face_detection.FaceAlignment(
+        face_detection.LandmarksType._2D, flip_input=False, device=dev_str)
+    dets = fd.get_detections_for_batch(np.array([fr]))
+    r = dets[0] if dets is not None else None
+    if r is not None:
+        y1 = max(0, int(r[1]))
+        y2 = min(fr.shape[0], int(r[3]) + 10)
+        x1 = max(0, int(r[0]))
+        x2 = min(fr.shape[1], int(r[2]))
+    else:
+        h, w = fr.shape[:2]
+        y1, y2, x1, x2 = int(h * .2), int(h * .8), int(w * .2), int(w * .8)
+        log.warning("[W2L] No face detected — centre-crop fallback")
+
+    _fcoords = (y1, y2, x1, x2)
+    _face_y1, _face_y2 = y1, y2
+    _face_x1, _face_x2 = x1, x2
+    _face_fh = y2 - y1
+    _face_fw = x2 - x1
+
+    # Cache resized face crop (same for every batch)
+    _face_cached = cv2.resize(fr[y1:y2, x1:x2], (W2L_FACE_SZ, W2L_FACE_SZ))
+    log.info("[W2L] Loaded. fp16=%s face=(%d,%d,%d,%d)", _fp16, y1, y2, x1, x2)
+
+
+def _load_ckpt(path: str, dev: str) -> Any:
+    loc: Any = dev if dev == "cpu" else None
+    try:
+        return torch.jit.load(path, map_location=loc)
+    except Exception:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            return torch.load(path, map_location=loc, weights_only=False)
+
+
+# ── LivePortrait ─────────────────────────────────────────────────────────────
+
+def _load_liveportrait() -> None:
+    global _lp_wrap, _lp_crop, _lp_cfg, _lp_ccfg
+    global _lp_fs, _lp_xs, _lp_xsi, _lp_Rs, _lp_src, _lp_ci, _lp_mask
+    global _lp_xcs
+
+    _lp_cfg = InferenceConfig(
+        flag_force_cpu=False, flag_pasteback=True, flag_do_crop=True,
+        flag_stitching=True, flag_relative_motion=True,
+        flag_use_half_precision=True, device_id=0)
+    _lp_ccfg = CropConfig()
+    _lp_wrap = LivePortraitWrapper(inference_cfg=_lp_cfg)
+    _lp_crop = Cropper(crop_cfg=_lp_ccfg)
+
+    assert _avatar is not None
+    src = cv2.cvtColor(_avatar, cv2.COLOR_BGR2RGB)
+    src = resize_to_limit(src, _lp_cfg.source_max_dim, _lp_cfg.source_division)
+    _lp_src = src
+
+    ci = _lp_crop.crop_source_image(src, _lp_ccfg)
+    if ci is None:
+        raise RuntimeError("LivePortrait: no face in avatar image")
+
+    # Normalize M_c2o → (2,3)
+    if "M_c2o" in ci:
+        M: np.ndarray = ci["M_c2o"]
+        if M.shape != (2, 3):
+            log.warning("[LP] Fixing M_c2o shape %s -> (2,3)", M.shape)
+            if M.shape == (3, 3):
+                M = M[:2, :]
+            elif M.shape == (6,):
+                M = M.reshape(2, 3)
+            else:
+                raise ValueError(f"Cannot fix M_c2o shape: {M.shape}")
+        ci["M_c2o"] = np.asarray(M, dtype=np.float32)
+    else:
+        log.warning("[LP] M_c2o missing")
+
+    # M_o2c = inverse of M_c2o (maps original frame → crop space)
+    if "M_c2o" in ci:
+        ci["M_o2c"] = np.asarray(
+            cv2.invertAffineTransform(ci["M_c2o"]), dtype=np.float32)
+    else:
+        raise RuntimeError("Cannot compute M_o2c: M_c2o missing")
+
+    _lp_ci = ci
+
+    Is      = _lp_wrap.prepare_source(ci["img_crop_256x256"])
+    _lp_xsi = _lp_wrap.get_kp_info(Is)
+    _lp_Rs  = get_rotation_matrix(_lp_xsi["pitch"], _lp_xsi["yaw"], _lp_xsi["roll"])
+    _lp_fs  = _lp_wrap.extract_feature_3d(Is)
+    _lp_xs  = _lp_wrap.transform_keypoint(_lp_xsi)
+    _lp_mask = prepare_paste_back(
+        _lp_cfg.mask_crop, ci["M_c2o"],
+        dsize=(src.shape[1], src.shape[0]))
+
+    # Cache source keypoints tensor
+    _lp_xcs = torch.as_tensor(_lp_xsi["kp"])
+
+    log.info("[LP] Loaded. Source features cached.")
+
+
+# ── Warmup ───────────────────────────────────────────────────────────────────
+
+def _warmup() -> None:
+    if _w2l is None or _avatar is None:
+        return
+    try:
+        mel = _pcm_to_mel(np.zeros(W2L_SR, np.float32))
+        wins = [mel[:, :W2L_MEL_STEP]] * min(4, BATCH_FRAMES)
+        _render_batch(wins)
+        log.info("[LipSync] GPU warmup done.")
+    except Exception as e:
+        log.warning("[LipSync] Warmup non-fatal: %s", e)
+
+
+def _build_idle_clip() -> None:
+    if _avatar is None:
+        return
+    try:
+        os.makedirs(OUTPUTS_DIR, exist_ok=True)
+        n = int(IDLE_DUR_S * FPS)
+        raw = IDLE_CLIP.replace(".mp4", "_raw.mp4")
+        _cv2_write([_avatar] * n, raw)
+        sil = np.zeros(int(IDLE_DUR_S * PCM_SR), np.float32)
+        _ffmpeg_mux_file(raw, sil, IDLE_CLIP)
+        try:
+            os.remove(raw)
+        except OSError:
+            pass
+        log.info("[LipSync] Idle clip ready.")
+    except Exception as e:
+        log.warning("[LipSync] Idle clip non-fatal: %s", e)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# AUDIO HELPERS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _pcm_to_mel(wav16k: np.ndarray) -> np.ndarray:
+    """Convert 16kHz float32 waveform → Wav2Lip mel spectrogram."""
+    assert _mel_tf is not None
+    w = np.asarray(signal.lfilter([1, -W2L_PREEMPH], [1], wav16k), dtype=np.float32)
+    mel = _mel_tf(torch.from_numpy(w).float()).cpu().numpy()
+    eps = np.exp(W2L_MIN_DB / 20.0 * np.log(10.0))
+    S = 20.0 * np.log10(np.maximum(eps, mel)) - W2L_REF_DB
+    return np.clip(
+        (2.0 * W2L_MAXABS) * ((S - W2L_MIN_DB) / (-W2L_MIN_DB)) - W2L_MAXABS,
+        -W2L_MAXABS, W2L_MAXABS,
+    )
+
+
+def _pcm24_to_wav16k(pcm: bytes) -> np.ndarray:
+    """24kHz int16 PCM → 16kHz float32 for Wav2Lip."""
+    arr = np.frombuffer(pcm, np.int16).astype(np.float32) / 32767.0
+    return torchaudio.functional.resample(
+        torch.from_numpy(arr), PCM_SR, W2L_SR).numpy()
+
+
+def _pcm24_to_f32(pcm: bytes) -> np.ndarray:
+    """24kHz int16 PCM → float32 for FFmpeg."""
+    return np.frombuffer(pcm, np.int16).astype(np.float32) / 32767.0
+
+
+def _any_to_pcm24(audio: bytes) -> bytes:
+    """Convert any audio format → 24kHz int16 PCM bytes."""
+    if not audio:
+        return b""
+    try:
+        w, sr = sf.read(io.BytesIO(audio), dtype="float32", always_2d=False)
+        if w.ndim > 1:
+            w = w.mean(axis=1)
+        if sr != PCM_SR:
+            w = torchaudio.functional.resample(
+                torch.from_numpy(w).float(), sr, PCM_SR).numpy()
+        return (np.clip(w, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+    except Exception:
+        return audio if len(audio) % 2 == 0 else audio[:-1]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CORE GPU RENDER — Fused Wav2Lip + LivePortrait
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _render_batch(mel_wins: List[np.ndarray]) -> List[np.ndarray]:
+    """
+    Render one batch through fused Wav2Lip + LivePortrait.
+
+    Fusion formula per frame:
+      1. Wav2Lip generates lip prediction from mel window
+      2. Lip prediction pasted onto full avatar frame
+      3. Frame warped into LivePortrait 256×256 crop space
+      4. LivePortrait extracts driving keypoints
+      5. Relative motion applied: source pose + driving delta
+      6. warp_decode → paste_back onto original frame
+
+    GPU renders ONE batch at a time — no memory contention.
+    """
+    global _ref_Rd0, _ref_xd0
+
+    # All required state
+    assert _w2l is not None and _avatar is not None
+    assert _lp_wrap is not None and _lp_cfg is not None
+    assert _lp_xsi is not None and _lp_fs is not None
+    assert _lp_xs is not None and _lp_Rs is not None
+    assert _lp_ci is not None and _lp_xcs is not None
+    assert _face_cached is not None and _dev is not None
+    assert "M_o2c" in _lp_ci
+
+    cfg  = _lp_cfg
+    wrap = _lp_wrap
+    xs   = _lp_xs
+    Rs   = _lp_Rs
+    fs   = _lp_fs
+    xsi  = _lp_xsi
+    ci   = _lp_ci
+    dev  = _dev
+    fp16 = _fp16
+    xcs  = _lp_xcs
+
+    N = len(mel_wins)
+
+    # ── STAGE 1: Wav2Lip forward pass ────────────────────────────────────
+    imgs   = np.tile(_face_cached, (N, 1, 1, 1))   # (N,96,96,3)
+    mels   = np.stack(mel_wins)                     # (N,80,16)
+    masked = imgs.copy()
+    masked[:, W2L_FACE_SZ // 2:] = 0               # mask lower half
+    img_in = np.concatenate((masked, imgs), axis=3) / 255.0
+    mel_in = mels[:, :, :, np.newaxis]
+
+    img_t = torch.from_numpy(img_in.transpose(0, 3, 1, 2)).float().to(dev, non_blocking=True)
+    mel_t = torch.from_numpy(mel_in.transpose(0, 3, 1, 2)).float().to(dev, non_blocking=True)
+
+    with torch.inference_mode():
+        pred = _w2l(mel_t, img_t)
+
+    pred_np = (pred.float().cpu().numpy().transpose(0, 2, 3, 1) * 255).astype(np.uint8)
+
+    # ── Paste Wav2Lip output onto full avatar frames ─────────────────────
+    y1, y2 = _face_y1, _face_y2
+    x1, x2 = _face_x1, _face_x2
+    fh, fw = _face_fh, _face_fw
+
+    w2l_bgr: List[np.ndarray] = []
+    for p in pred_np:
+        frame = _avatar.copy()
+        frame[y1:y2, x1:x2] = cv2.resize(p, (fw, fh))
+        w2l_bgr.append(frame)
+
+    del img_t, mel_t, pred, pred_np
+
+    # ── STAGE 2: Crop driving faces via LivePortrait pipeline ─────────────
+    # Use the proper crop_driving_video() that detects + aligns the face in
+    # each driving frame.  The old warpAffine shortcut assumed the face was
+    # in the exact same position as the source, but the Wav2Lip-altered lip
+    # region may not align perfectly, causing subtle lip geometry errors.
+    driving_rgb_lst: List[np.ndarray] = [f[..., ::-1].copy() for f in w2l_bgr]
+    assert _lp_crop is not None
+    ret_d = _lp_crop.crop_driving_video(driving_rgb_lst)
+    driving_rgb_crop_lst = ret_d["frame_crop_lst"]
+    rgb_lst: List[np.ndarray] = [
+        cv2.resize(f, (LP_SIZE, LP_SIZE)) for f in driving_rgb_crop_lst
+    ]
+
+    # ── STAGE 3: LivePortrait keypoints + motion ─────────────────────────
+    _I_raw    = wrap.prepare_videos(rgb_lst)
+    I_d_batch = _I_raw.squeeze(1)
+
+    xd_all = wrap.get_kp_info(I_d_batch)
+    Rd_all = get_rotation_matrix(xd_all["pitch"], xd_all["yaw"], xd_all["roll"])
+
+    # Set reference pose (first batch of each request)
+    with _ref_lock:
+        if _ref_Rd0 is None:
+            _ref_Rd0 = Rd_all[0:1].clone()
+            _ref_xd0 = {
+                k: v[0:1].clone() if isinstance(v, torch.Tensor) else v
+                for k, v in xd_all.items()
+            }
+        Rd0 = _ref_Rd0
+        xd0 = _ref_xd0  # type: ignore[assignment]
+
+    # Vectorized relative motion
+    if cfg.flag_relative_motion:
+        R_new = (Rd_all @ Rd0.permute(0, 2, 1)) @ Rs
+        s_new = xsi["scale"] * (xd_all["scale"] / xd0["scale"])
+        t_new = (xsi["t"] + (xd_all["t"] - xd0["t"])).clone()
+    else:
+        R_new = Rd_all
+        s_new = xsi["scale"]
+        t_new = xd_all["t"].clone()
+
+    t_new[..., 2] = 0.0
+
+    # Batched keypoint transform: (N,n_kp,3)
+    x_new = s_new.unsqueeze(-1) * (xcs @ R_new + xd_all["exp"]) + t_new.unsqueeze(-2)
+
+    if cfg.flag_stitching:
+        stitched = [wrap.stitching(xs, x_new[i:i+1]) for i in range(N)]
+        x_new = torch.cat(stitched, dim=0)
+
+    x_new = xs + (x_new - xs) * cfg.driving_multiplier
+
+    # ── STAGE 4: Warp decode ─────────────────────────────────────────────
+    fs_exp = fs.expand(N, *fs.shape[1:])
+    xs_exp = xs.expand(N, *xs.shape[1:])
+
+    with torch.inference_mode():
+        ret = wrap.warp_decode(fs_exp, xs_exp, x_new)
+
+    out_tensor = ret["out"] if isinstance(ret, dict) else ret
+    I_p_all: List[np.ndarray] = list(wrap.parse_output(out_tensor))  # type: ignore[arg-type]
+
+    del _I_raw, I_d_batch, xd_all, Rd_all, x_new, fs_exp, xs_exp, ret, out_tensor
+
+    # ── STAGE 5: Paste back onto source ──────────────────────────────────
+    src_local  = _lp_src
+    mask_local = _lp_mask
+
+    if cfg.flag_pasteback and src_local is not None and mask_local is not None:
+        def _pb(ip: np.ndarray) -> np.ndarray:
+            return paste_back(ip, ci["M_c2o"], src_local, mask_local)  # type: ignore[arg-type]
+        return list(_PASTE_POOL.map(_pb, I_p_all))
+
+    return list(I_p_all)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# FFmpeg HELPERS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _cv2_write(frames: List[np.ndarray], path: str) -> None:
+    """Write frames to MP4 using OpenCV."""
+    h, w = frames[0].shape[:2]
+    try:
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")  # type: ignore[attr-defined]
+    except AttributeError:
+        fourcc = 0x7634706D
+    wr = cv2.VideoWriter(path, fourcc, FPS, (w, h))
+    for f in frames:
+        wr.write(f)
+    wr.release()
+
+
+def _ffmpeg_mux_chunk(
+    frames_rgb: List[np.ndarray],
+    audio_f32:  np.ndarray,
+    t_start:    float,
+    out_path:   str,
+) -> bool:
+    """Mux one batch of frames + audio slice → fragmented MP4 chunk."""
+    n     = len(frames_rgb)
+    t_end = t_start + n / FPS
+    s0    = int(t_start * PCM_SR)
+    s1    = min(int(t_end * PCM_SR), len(audio_f32))
+    audio = audio_f32[s0:s1] if s1 > s0 else np.zeros(int(n / FPS * PCM_SR), np.float32)
+
+    h_px, w_px = frames_rgb[0].shape[:2]
+    aud_tmp = out_path + ".aud"
+    try:
+        with open(aud_tmp, "wb") as af:
+            af.write(audio.tobytes())
+        raw = b"".join(f[..., ::-1].tobytes() for f in frames_rgb)
+        r = subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-f", "rawvideo", "-vcodec", "rawvideo",
+                "-pix_fmt", "bgr24", "-s", f"{w_px}x{h_px}",
+                "-r", str(int(FPS)), "-i", "pipe:0",
+                "-f", "f32le", "-ar", "24000", "-ac", "1", "-i", aud_tmp,
+                "-map", "0:v", "-map", "1:a",
+                "-c:v", "libx264", "-preset", "ultrafast",
+                "-profile:v", "baseline", "-level", "3.0",
+                "-tune", "zerolatency",
+                "-x264-params", "keyint=30:min-keyint=30:scenecut=0",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                out_path,
+            ],
+            input=raw,
+            capture_output=True,
+            timeout=60,
+            creationflags=_WIN_FLAGS,
+        )
+        if r.returncode != 0:
+            log.error("[Mux] FFmpeg: %s", r.stderr.decode(errors="ignore")[:400])
+        return r.returncode == 0
+    except Exception as exc:
+        log.error("[Mux] chunk: %s", exc)
+        return False
+    finally:
+        try:
+            os.remove(aud_tmp)
+        except OSError:
+            pass
+
+
+def _ffmpeg_mux_file(video: str, audio_f32: np.ndarray, out: str) -> bool:
+    """Mux a video file + raw audio → MP4."""
+    aud_tmp = out + ".aud"
+    try:
+        with open(aud_tmp, "wb") as af:
+            af.write(audio_f32.tobytes())
+        r = subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", video,
+                "-f", "f32le", "-ar", "24000", "-ac", "1", "-i", aud_tmp,
+                "-map", "0:v", "-map", "1:a",
+                "-c:v", "libx264", "-preset", "ultrafast",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+                "-movflags", "+faststart", out,
+            ],
+            capture_output=True, timeout=60, creationflags=_WIN_FLAGS,
+        )
+        return r.returncode == 0
+    except Exception as exc:
+        log.error("[Mux] file: %s", exc)
+        return False
+    finally:
+        try:
+            os.remove(aud_tmp)
+        except OSError:
+            pass
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PIPELINE THREADS
+# ─────────────────────────────────────────────────────────────────────────────
+#
+#   RenderThread (GPU) ──→ Queue(maxsize=2) ──→ MuxThread (CPU/FFmpeg)
+#
+#   GPU renders batch N  while  CPU muxes batch N-1
+#   GPU never waits for CPU (unless queue is full — back-pressure)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _thread_render(
+    all_wins: List[np.ndarray],
+    render_q: "Queue[Any]",
+    err_q:    "Queue[Any]",
+) -> None:
+    """GPU render thread — sequential batches, one at a time."""
+    global _ref_Rd0, _ref_xd0
+
+    n_total   = len(all_wins)
+    n_batches = (n_total + BATCH_FRAMES - 1) // BATCH_FRAMES
+
+    # Reset reference pose at start of every request
+    with _ref_lock:
+        _ref_Rd0 = None
+        _ref_xd0 = None
+
+    try:
+        for bi in range(n_batches):
+            b0 = bi * BATCH_FRAMES
+            b1 = min(b0 + BATCH_FRAMES, n_total)
+            frames = _render_batch(all_wins[b0:b1])
+            log.info("[Render] batch %d/%d (%d frames) done", bi + 1, n_batches, len(frames))
+            render_q.put((bi, frames))  # blocks if MuxThread is slow
+        render_q.put(None)  # sentinel
+    except Exception as exc:
+        log.error("[Render] error: %s", exc, exc_info=True)
+        err_q.put(exc)
+        render_q.put(None)
+    finally:
+        with _ref_lock:
+            _ref_Rd0 = None
+            _ref_xd0 = None
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            log.info("[Render] GPU cache cleared.")
+
+
+def _thread_mux(
+    render_q:  "Queue[Any]",
+    audio_f32: np.ndarray,
+    out_dir:   str,
+    on_chunk:  Callable[[str], None],
+    err_q:     "Queue[Any]",
+) -> None:
+    """CPU mux thread — FFmpeg encodes each batch as it arrives from GPU."""
+    try:
+        while True:
+            item = render_q.get()
+            if item is None:
+                break
+            bi, frames = item
+
+            t_start = (bi * BATCH_FRAMES) / FPS
+            path = os.path.join(out_dir, f"chunk_{bi:03d}.mp4")
+
+            ok = _ffmpeg_mux_chunk(frames, audio_f32, t_start, path)
+            if ok:
+                log.info("[Mux] chunk_%03d ready → browser", bi)
+                on_chunk(path)
+            else:
+                log.error("[Mux] chunk_%03d FFmpeg failed", bi)
+
+        err_q.put(None)
+    except Exception as exc:
+        log.error("[Mux] error: %s", exc, exc_info=True)
+        err_q.put(exc)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ORCHESTRATOR
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _run_pipeline(
+    pcm:      StreamingPCMBuffer,
+    out_dir:  str,
+    on_chunk: Callable[[str], None],
+    on_error: Callable[[Exception], None],
+) -> None:
+    """Wait for TTS → compute mel → start RenderThread + MuxThread."""
+    try:
+        # Wait for TTS to finish
+        while not pcm.is_done():
+            pcm.wait(timeout=0.02)
+
+        raw_pcm = pcm.read_all()
+        if len(raw_pcm) < MIN_PCM_BYTES:
+            msg = (f"PCM too small: {len(raw_pcm)} bytes "
+                   f"(need >= {MIN_PCM_BYTES}).")
+            log.error("[Pipeline] %s", msg)
+            on_error(RuntimeError(msg))
+            return
+
+        os.makedirs(out_dir, exist_ok=True)
+
+        # Compute all mel windows upfront
+        wav16k     = _pcm24_to_wav16k(raw_pcm)
+        mel        = _pcm_to_mel(wav16k)
+        total_steps = mel.shape[1]
+
+        log.info("[Pipeline] PCM=%d bytes  mel_steps=%d", len(raw_pcm), total_steps)
+
+        all_wins: List[np.ndarray] = []
+        i = 0
+        while True:
+            ms = int(i * MEL_PER_FRAME)
+            if ms + W2L_MEL_STEP > total_steps:
+                break
+            all_wins.append(mel[:, ms:ms + W2L_MEL_STEP])
+            i += 1
+
+        if not all_wins:
+            msg = f"Audio too short: mel_steps={total_steps}, need >= {W2L_MEL_STEP}."
+            log.error("[Pipeline] %s", msg)
+            on_error(RuntimeError(msg))
+            return
+
+        n_total   = len(all_wins)
+        n_batches = (n_total + BATCH_FRAMES - 1) // BATCH_FRAMES
+        audio_f32 = _pcm24_to_f32(raw_pcm)
+
+        log.info("[Pipeline] %d frames → %d batches (GPU seq, CPU mux parallel)",
+                 n_total, n_batches)
+
+        # Start threads: Queue(maxsize=2)
+        render_q: Queue[Any] = Queue(maxsize=2)
+        err_q:    Queue[Any] = Queue()
+
+        t_render = threading.Thread(
+            target=_thread_render,
+            args=(all_wins, render_q, err_q),
+            daemon=True, name="RenderThread")
+        t_mux = threading.Thread(
+            target=_thread_mux,
+            args=(render_q, audio_f32, out_dir, on_chunk, err_q),
+            daemon=True, name="MuxThread")
+
+        t_render.start()
+        t_mux.start()
+        t_render.join()
+        t_mux.join()
+
+        errs = []
+        while not err_q.empty():
+            e = err_q.get_nowait()
+            if isinstance(e, Exception):
+                errs.append(e)
+        if errs:
+            on_error(errs[0])
+
+    except Exception as exc:
+        log.error("[Pipeline] fatal: %s", exc, exc_info=True)
+        on_error(exc)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PUBLIC ASYNC API
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def generate_lipsync_stream_from_buffer(
+    pcm:     StreamingPCMBuffer,
+    out_dir: Optional[str] = None,
+) -> AsyncIterator[str]:
+    """Async generator that yields chunk file paths as they're muxed."""
+    if not _is_ready():
+        preload_models()
+
+    d = out_dir or os.path.join(OUTPUTS_DIR, uuid.uuid4().hex[:8])
+    os.makedirs(d, exist_ok=True)
+
+    loop   = asyncio.get_running_loop()
+    path_q: asyncio.Queue[Any] = asyncio.Queue()
+
+    def _on_chunk(path: str) -> None:
+        loop.call_soon_threadsafe(path_q.put_nowait, path)
+
+    def _on_error(exc: Exception) -> None:
+        loop.call_soon_threadsafe(path_q.put_nowait, exc)
+
+    def _run() -> None:
+        _run_pipeline(pcm, d, _on_chunk, _on_error)
+        loop.call_soon_threadsafe(path_q.put_nowait, None)
+
+    threading.Thread(target=_run, daemon=True, name="PipelineOrchestrator").start()
+
+    while True:
+        item = await path_q.get()
+        if item is None:
+            break
+        if isinstance(item, Exception):
+            raise item
+        yield item
+
+
+async def generate_lipsync_video(audio: bytes) -> str:
+    """One-shot: audio bytes → single output video path."""
+    buf = StreamingPCMBuffer()
+    buf.write(_any_to_pcm24(audio))
+    buf.mark_done()
+    first: Optional[str] = None
+    async for path in generate_lipsync_stream_from_buffer(buf):
+        if first is None:
+            first = path
+    if first is None:
+        raise RuntimeError("Pipeline produced no output")
+    return first
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# STT (faster-whisper, optional)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _transcribe_fast(wav_bytes: bytes) -> str:
+    """Local STT via faster-whisper (optional dependency)."""
+    try:
+        from faster_whisper import WhisperModel  # type: ignore[import]
+        import tempfile
+        mdl = WhisperModel(
+            "base.en",
+            device="cuda" if torch.cuda.is_available() else "cpu",
+            compute_type="float16" if torch.cuda.is_available() else "int8",
+        )
+        with tempfile.NamedTemporaryFile(
+            suffix=".wav", delete=False, dir=TEMP_AUDIO_DIR
+        ) as f:
+            f.write(wav_bytes)
+            tmp = f.name
+        try:
+            segs, _ = mdl.transcribe(
+                tmp, beam_size=1, vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 200})
+            return " ".join(s.text for s in segs).strip()
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    except ImportError:
+        return ""
+    except Exception as exc:
+        log.warning("[STT] faster-whisper: %s", exc)
+        return ""
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CLEANUP
+# ─────────────────────────────────────────────────────────────────────────────
+
+def cleanup_old_outputs(keep: int = 20) -> None:
+    """Remove old output directories, keeping the most recent `keep`."""
+    if not os.path.isdir(OUTPUTS_DIR):
+        return
+    dirs = sorted(
+        [d for d in os.listdir(OUTPUTS_DIR)
+         if os.path.isdir(os.path.join(OUTPUTS_DIR, d))],
+        key=lambda d: os.path.getctime(os.path.join(OUTPUTS_DIR, d)),
+    )
+    for old in dirs[:-keep]:
+        shutil.rmtree(os.path.join(OUTPUTS_DIR, old), ignore_errors=True)
+
+
+app.py:
+"""
+app.py — FastAPI Realtime Avatar Server
+========================================
+
+Flow per request:
+  1. idle_clip     → browser immediately
+  2. OpenAI Realtime → STT + LLM + TTS PCM → StreamingPCMBuffer
+  3. Pipeline: RenderThread (GPU) → Queue(2) → MuxThread (FFmpeg)
+  4. text_response → browser (with total_chunks for progress)
+  5. video_chunk   → browser (sequential playback)
+
+Supports: WebSocket, HTTP fallback, WebRTC (optional)
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import logging
+import os
+import subprocess
+import tempfile
+import uuid
+import wave
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator
+
+import cv2
+import httpx
+import numpy as np
+import soundfile as sf
+import torch
+import torchaudio
+import websockets
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from starlette.requests import Request
+from starlette.websockets import WebSocketDisconnect, WebSocketState
+
+from config import (
+    AVATAR_VIDEO_PATH,
+    OPENAI_API_KEY,
+    OUTPUTS_DIR,
+    SYSTEM_PROMPT,
+    TEMP_AUDIO_DIR,
+)
+from lipsync_service import (
+    StreamingPCMBuffer,
+    _any_to_pcm24,
+    _transcribe_fast,
+    cleanup_old_outputs,
+    generate_lipsync_stream_from_buffer,
+    generate_lipsync_video,
+    get_idle_clip_path,
+    get_preload_status,
+    preload_models,
+)
+
+# WebRTC import (optional)
+try:
+    from aiortc import MediaStreamTrack, RTCPeerConnection, RTCSessionDescription
+    from aiortc.contrib.media import MediaRelay
+    _AIORTC = True
+except Exception:
+    _AIORTC = False
+    RTCPeerConnection     = None   # type: ignore[assignment,misc]
+    RTCSessionDescription = None   # type: ignore[assignment]
+    MediaStreamTrack      = object # type: ignore[assignment,misc]
+    MediaRelay            = None   # type: ignore[assignment]
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+log = logging.getLogger(__name__)
+
+# ── OpenAI config ────────────────────────────────────────────────────────────
+RT_MODEL = os.getenv("OPENAI_REALTIME_MODEL", "gpt-4o-realtime-preview-2024-12-17")
+RT_VOICE = os.getenv("OPENAI_REALTIME_VOICE", "alloy")
+RT_URL   = f"wss://api.openai.com/v1/realtime?model={RT_MODEL}"
+FB_CHAT  = os.getenv("OPENAI_FALLBACK_TEXT_MODEL", "gpt-4o-mini")
+FB_TTS   = os.getenv("OPENAI_FALLBACK_TTS_MODEL", "tts-1")
+
+_pcs:   set = set()
+_relay: Any = MediaRelay() if (_AIORTC and MediaRelay is not None) else None
+
+os.makedirs(TEMP_AUDIO_DIR, exist_ok=True)
+os.makedirs(OUTPUTS_DIR, exist_ok=True)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LIFESPAN
+# ─────────────────────────────────────────────────────────────────────────────
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if not OPENAI_API_KEY:
+        log.warning("OPENAI_API_KEY not set.")
+    t1 = asyncio.create_task(_bg_preload())
+    t2 = asyncio.create_task(_warm_ws())
+    yield
+    for t in (t1, t2):
+        if not t.done():
+            t.cancel()
+    if _AIORTC:
+        await asyncio.gather(*[pc.close() for pc in _pcs], return_exceptions=True)
+        _pcs.clear()
+
+
+async def _bg_preload() -> None:
+    try:
+        await asyncio.get_running_loop().run_in_executor(None, preload_models)
+        log.info("[App] Models ready.")
+    except Exception as e:
+        log.error("[App] Preload failed: %s", e, exc_info=True)
+
+
+async def _warm_ws() -> None:
+    if not OPENAI_API_KEY:
+        return
+    try:
+        async with websockets.connect(
+            RT_URL,
+            additional_headers={
+                "Authorization": f"Bearer {OPENAI_API_KEY}",
+                "OpenAI-Beta": "realtime=v1",
+            },
+            ping_interval=None,
+            open_timeout=5,
+            close_timeout=3,
+        ) as _:
+            await asyncio.sleep(0.1)
+        log.info("[App] Realtime WS TLS pre-warmed.")
+    except Exception as e:
+        log.debug("[App] WS warmup non-fatal: %s", e)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# APP
+# ─────────────────────────────────────────────────────────────────────────────
+
+app = FastAPI(title="Realtime Avatar Chat", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory="static"), name="static")
+app.mount("/outputs", StaticFiles(directory=OUTPUTS_DIR), name="outputs")
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    with open(os.path.join("static", "index.html"), encoding="utf-8") as f:
+        return HTMLResponse(f.read())
+
+
+@app.get("/api/avatar-video")
+async def get_avatar_video():
+    if not os.path.exists(AVATAR_VIDEO_PATH):
+        raise HTTPException(404, "Avatar video not found")
+    return FileResponse(AVATAR_VIDEO_PATH, media_type="video/mp4")
+
+
+@app.get("/api/avatar-image")
+async def get_avatar_image():
+    if not os.path.exists(AVATAR_VIDEO_PATH):
+        raise HTTPException(404, "Avatar not found")
+    cap = cv2.VideoCapture(AVATAR_VIDEO_PATH)
+    best: Any = None
+    best_s = -1.0
+    for _ in range(30):
+        ok, fr = cap.read()
+        if not ok or fr is None:
+            break
+        s = float(fr.mean())
+        if s > best_s:
+            best_s, best = s, fr
+        if s > 35.0:
+            break
+    cap.release()
+    if best is None:
+        raise HTTPException(500, "Cannot extract frame")
+    ok2, enc = cv2.imencode(".jpg", best, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+    if not ok2:
+        raise HTTPException(500, "Cannot encode")
+    return Response(enc.tobytes(), media_type="image/jpeg")
+
+
+@app.get("/api/preload-status")
+async def preload_status():
+    return JSONResponse(get_preload_status())
+
+
+@app.get("/api/idle-clip")
+async def idle_clip_api():
+    p = get_idle_clip_path()
+    if p and os.path.exists(p):
+        rel = os.path.relpath(p, OUTPUTS_DIR).replace(os.sep, "/")
+        return JSONResponse({"url": f"/outputs/{rel}"})
+    return JSONResponse({"url": None})
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# AUDIO UTILITIES
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _pcm24_to_wav(pcm: bytes) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+
+async def _ensure_wav(audio: bytes) -> bytes:
+    if not audio:
+        return audio
+    if audio[:4] == b"RIFF":
+        return audio
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".bin", dir=TEMP_AUDIO_DIR) as fi:
+        fi.write(audio)
+        ip = fi.name
+    op = os.path.join(TEMP_AUDIO_DIR, f"c_{uuid.uuid4().hex[:6]}.wav")
+    try:
+        loop = asyncio.get_running_loop()
+        r = await loop.run_in_executor(None, lambda: subprocess.run(
+            ["ffmpeg", "-y", "-i", ip, "-ar", "24000", "-ac", "1", "-f", "wav", op],
+            capture_output=True, timeout=20))
+        if r.returncode != 0:
+            return audio
+        if not os.path.exists(op):
+            return audio
+        data = await loop.run_in_executor(None, lambda: open(op, "rb").read())
+        return data or audio
+    except Exception:
+        return audio
+    finally:
+        for p in (ip, op):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# OPENAI REALTIME STREAMING
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def _realtime_stream(text: str = "", wav_bytes: bytes = b"") -> AsyncIterator[dict]:
+    """
+    Stream through OpenAI Realtime API.
+    Yields: {type: "text"/"audio"/"transcription", content/buffer}
+    """
+    if not OPENAI_API_KEY:
+        raise RuntimeError("OPENAI_API_KEY not set")
+
+    hdr = {"Authorization": f"Bearer {OPENAI_API_KEY}", "OpenAI-Beta": "realtime=v1"}
+    async with websockets.connect(
+        RT_URL,
+        additional_headers=hdr,
+        ping_interval=20,
+        ping_timeout=30,
+        close_timeout=10,
+    ) as ws:
+        await ws.send(json.dumps({"type": "session.update", "session": {
+            "instructions": SYSTEM_PROMPT, "voice": RT_VOICE,
+            "modalities": ["text", "audio"],
+            "input_audio_format": "pcm16", "output_audio_format": "pcm16",
+            "input_audio_transcription": {"model": "whisper-1"},
+        }}))
+
+        if text.strip():
+            await ws.send(json.dumps({"type": "conversation.item.create", "item": {
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": text.strip()}],
+            }}))
+        else:
+            pcm = _any_to_pcm24(wav_bytes)
+            if not pcm:
+                raise RuntimeError("Empty PCM")
+            for i in range(0, len(pcm), 48000):
+                await ws.send(json.dumps({"type": "input_audio_buffer.append",
+                                          "audio": base64.b64encode(pcm[i:i+48000]).decode()}))
+            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+
+        await ws.send(json.dumps({"type": "response.create",
+                                  "response": {"modalities": ["text", "audio"]}}))
+
+        async for raw in ws:
+            ev = json.loads(raw)
+            et = ev.get("type", "")
+            if et == "error":
+                raise RuntimeError(f"Realtime: {ev}")
+            elif et in ("response.output_text.delta", "response.text.delta"):
+                d = ev.get("delta", "")
+                if d:
+                    yield {"type": "text", "content": d}
+            elif et in ("response.audio.delta", "response.output_audio.delta"):
+                b = ev.get("delta", "")
+                if b:
+                    yield {"type": "audio", "buffer": base64.b64decode(b)}
+            elif et == "conversation.item.input_audio_transcription.completed":
+                t = (ev.get("transcript", "") or "").strip()
+                if t:
+                    yield {"type": "transcription", "content": t}
+            elif et in ("response.done", "response.completed"):
+                break
+
+
+async def _http_fallback(text: str = "", wav_bytes: bytes = b"") -> tuple[str, str, bytes]:
+    """Fallback: OpenAI Chat + TTS HTTP endpoints."""
+    if not OPENAI_API_KEY:
+        raise RuntimeError("OPENAI_API_KEY not set")
+    hdr = {"Authorization": f"Bearer {OPENAI_API_KEY}"}
+    user = text.strip()
+    async with httpx.AsyncClient(timeout=60.0) as c:
+        if not user:
+            if not wav_bytes:
+                raise RuntimeError("No input")
+            loop = asyncio.get_running_loop()
+            user = await loop.run_in_executor(None, _transcribe_fast, wav_bytes) or ""
+            if not user:
+                r = await c.post("https://api.openai.com/v1/audio/transcriptions",
+                                 headers=hdr, files={"file": ("a.wav", wav_bytes, "audio/wav")},
+                                 data={"model": "whisper-1"})
+                r.raise_for_status()
+                user = (r.json().get("text", "") or "").strip()
+            if not user:
+                raise RuntimeError("Transcription empty")
+
+        cr = await c.post("https://api.openai.com/v1/chat/completions",
+                          headers={**hdr, "Content-Type": "application/json"},
+                          json={"model": FB_CHAT,
+                                "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+                                             {"role": "user", "content": user}],
+                                "temperature": 0.7, "max_tokens": 220})
+        cr.raise_for_status()
+        reply = (cr.json()["choices"][0]["message"]["content"] or "").strip()
+
+        sr = await c.post("https://api.openai.com/v1/audio/speech",
+                          headers={**hdr, "Content-Type": "application/json"},
+                          json={"model": FB_TTS, "voice": RT_VOICE,
+                                "input": reply, "format": "wav"})
+        sr.raise_for_status()
+        return user, reply, sr.content
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MAIN PIPELINE (WebSocket streaming)
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def _pipeline_stream(audio_bytes: bytes, text_override: str = "") -> AsyncIterator[dict]:
+    """
+    Full pipeline: TTS → mel → GPU render → FFmpeg mux → stream chunks.
+    Yields WS messages: idle_clip, text_response, video_chunk, error.
+    """
+    # 1. Idle clip immediately
+    idle = get_idle_clip_path()
+    if idle and os.path.exists(idle):
+        rel = os.path.relpath(idle, OUTPUTS_DIR).replace(os.sep, "/")
+        yield {"type": "idle_clip", "url": f"/outputs/{rel}"}
+
+    wav: bytes = b""
+    if not text_override.strip() and audio_bytes:
+        wav = await _ensure_wav(audio_bytes)
+
+    initial_transcript = text_override.strip()
+    if not initial_transcript and wav:
+        loop = asyncio.get_running_loop()
+        initial_transcript = await loop.run_in_executor(None, _transcribe_fast, wav) or ""
+
+    job_dir = os.path.join(OUTPUTS_DIR, uuid.uuid4().hex[:8])
+    os.makedirs(job_dir, exist_ok=True)
+
+    # active_buf pattern: re-point to fallback_buf if Realtime fails
+    realtime_buf = StreamingPCMBuffer()
+    active_buf   = realtime_buf
+    text_parts:   list[str] = []
+    final_transcript = initial_transcript
+    reply = ""
+
+    # 2. Stream TTS → feed PCM buffer
+    try:
+        async for ev in _realtime_stream(text=initial_transcript, wav_bytes=wav):
+            if ev["type"] == "transcription":
+                final_transcript = ev["content"]
+            elif ev["type"] == "text":
+                text_parts.append(ev["content"])
+            elif ev["type"] == "audio":
+                realtime_buf.write(ev["buffer"])
+
+        realtime_buf.mark_done()
+        reply = "".join(text_parts)
+        if active_buf.nbytes == 0:
+            raise RuntimeError("Realtime API returned 0 bytes of audio (noise or glitch). Forcing HTTP fallback.")
+        log.info("[Pipeline] Realtime OK. PCM=%d bytes", active_buf.nbytes)
+
+    except Exception as rt_err:
+        log.warning("[Pipeline] Realtime failed (%s), trying HTTP fallback.", rt_err)
+        realtime_buf.mark_done()
+
+        try:
+            u, r, tts_wav = await _http_fallback(
+                text=final_transcript or text_override, wav_bytes=wav)
+            final_transcript = u
+            reply = r
+            wf, sr2 = sf.read(io.BytesIO(tts_wav), dtype="float32", always_2d=False)
+            if wf.ndim > 1:
+                wf = wf.mean(axis=1)
+            if sr2 != 24000:
+                wf = torchaudio.functional.resample(
+                    torch.from_numpy(wf).float(), sr2, 24000).numpy()
+            pcm_bytes = (np.clip(wf, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+
+            fallback_buf = StreamingPCMBuffer()
+            fallback_buf.write(pcm_bytes)
+            fallback_buf.mark_done()
+            active_buf = fallback_buf
+            log.info("[Pipeline] Fallback OK. PCM=%d bytes", active_buf.nbytes)
+
+        except Exception as fb_err:
+            log.error("[Pipeline] Fallback failed: %s", fb_err, exc_info=True)
+            try:
+                import shutil
+                shutil.rmtree(job_dir, ignore_errors=True)
+            except Exception:
+                pass
+            yield {"type": "error", "error": str(fb_err)}
+            return
+
+    # 3. Estimate total chunks
+    _pcm_dur_s  = active_buf.nbytes / (24_000 * 2)
+    _est_chunks = max(1, int(_pcm_dur_s * 25.0 / 10))  # FPS=25, BATCH=10
+
+    # 4. Reply text
+    yield {"type": "text_response",
+           "user_text":    final_transcript,
+           "reply_text":   reply,
+           "total_chunks": _est_chunks,
+           "_text_input":  bool(text_override.strip())}
+
+    # 5. Stream video chunks
+    seg_num = 0
+    try:
+        async for chunk_path in generate_lipsync_stream_from_buffer(active_buf, job_dir):
+            rel = os.path.relpath(chunk_path, OUTPUTS_DIR).replace(os.sep, "/")
+            yield {"type": "video_chunk",
+                   "url":       f"/outputs/{rel}",
+                   "seg_index": seg_num,
+                   "total":     _est_chunks}
+            log.info("[Pipeline] video_chunk seg_%03d → browser", seg_num)
+            seg_num += 1
+    except Exception as e:
+        log.error("[Pipeline] video error: %s", e, exc_info=True)
+        yield {"type": "error", "error": str(e)}
+    finally:
+        cleanup_old_outputs()
+
+
+async def _pipeline_http(audio: bytes, text: str = "") -> dict:
+    """HTTP fallback pipeline (non-streaming)."""
+    user = text.strip()
+    reply = ""
+    tts: bytes = b""
+    try:
+        parts: list[str] = []
+        acc = bytearray()
+        tr = ""
+        async for ev in _realtime_stream(text=user, wav_bytes=await _ensure_wav(audio)):
+            if ev["type"] == "text":
+                parts.append(ev["content"])
+            elif ev["type"] == "audio":
+                acc.extend(ev["buffer"])
+            elif ev["type"] == "transcription":
+                tr = ev["content"]
+        if not user:
+            user = tr
+        reply = "".join(parts)
+        if acc:
+            tts = _pcm24_to_wav(bytes(acc))
+    except Exception as e:
+        log.warning("[HTTP] Realtime failed: %s", e)
+        try:
+            user, reply, tts = await _http_fallback(text=text, wav_bytes=await _ensure_wav(audio))
+        except Exception as fb_e:
+            log.error("[HTTP] Fallback failed: %s", fb_e, exc_info=True)
+            return {"type": "error", "error": str(fb_e), "_text_input": bool(text.strip())}
+
+    vid = None
+    try:
+        p = await generate_lipsync_video(tts)
+        vid = f"/outputs/{os.path.relpath(p, OUTPUTS_DIR).replace(os.sep, '/')}"
+    except Exception as e:
+        log.error("[HTTP] lipsync: %s", e, exc_info=True)
+    finally:
+        cleanup_old_outputs()
+
+    return {"type": "response", "user_text": user, "reply_text": reply,
+            "audio_b64": base64.b64encode(tts).decode(), "video_url": vid,
+            "_text_input": bool(text.strip())}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ENDPOINTS
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.post("/api/chat")
+async def chat_http(request: Request, audio: UploadFile = File(None)):
+    try:
+        txt = request.query_params.get("text", "").strip()
+        ab = await audio.read() if audio else b""
+        return JSONResponse(await _pipeline_http(ab, txt))
+    except Exception as e:
+        log.error("[HTTP] %s", e, exc_info=True)
+        raise HTTPException(500, str(e))
+
+
+@app.websocket("/ws/chat")
+async def ws_chat(ws: WebSocket):
+    await ws.accept()
+    log.info("[WS] connected")
+
+    async def send(d: dict) -> bool:
+        try:
+            if ws.client_state != WebSocketState.CONNECTED:
+                return False
+            await ws.send_json(d)
+            return True
+        except (WebSocketDisconnect, RuntimeError):
+            return False
+
+    try:
+        while True:
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            txt: str = ""
+            ab: bytes = b""
+            if "text" in msg:
+                try:
+                    d = json.loads(msg["text"])
+                    if d.get("type") == "text":
+                        txt = (d.get("text", "") or "").strip()
+                except Exception:
+                    pass
+            elif "bytes" in msg:
+                ab = msg["bytes"] or b""
+            if not txt and not ab:
+                continue
+            log.info("[WS] text=%s audio=%d bytes", bool(txt), len(ab))
+            try:
+                async for m in _pipeline_stream(ab, txt):
+                    if not await send(m):
+                        log.info("[WS] client disconnected")
+                        return
+            except (WebSocketDisconnect, RuntimeError):
+                return
+            except Exception as e:
+                log.error("[WS] %s", e, exc_info=True)
+                await send({"type": "error", "error": str(e)})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        log.info("[WS] disconnected")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# WebRTC (optional — requires aiortc)
+# ─────────────────────────────────────────────────────────────────────────────
+
+if _AIORTC:
+    class _AudioRec:
+        def __init__(self, track: Any) -> None:
+            self.track = track
+            self.frames: list[Any] = []
+            self.task: Any = None
+
+        async def start(self) -> None:
+            self.task = asyncio.create_task(self._rec())
+
+        async def _rec(self) -> None:
+            try:
+                while True:
+                    f = await self.track.recv()
+                    self.frames.append(f.to_ndarray().flatten())
+            except Exception:
+                pass
+
+        def stop(self) -> None:
+            if self.task:
+                self.task.cancel()
+
+        def wav(self, sr: int = 48000) -> bytes:
+            if not self.frames:
+                return b""
+            pcm = np.concatenate(self.frames)
+            if pcm.dtype in (np.float32, np.float64):
+                pcm = np.clip(pcm * 32767, -32768, 32767).astype(np.int16)
+            elif pcm.dtype != np.int16:
+                pcm = pcm.astype(np.int16)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+            return buf.getvalue()
+
+    @app.post("/api/webrtc/offer")
+    async def webrtc_offer(request: Request):
+        assert RTCPeerConnection is not None and RTCSessionDescription is not None
+        r_local = _relay
+        body = await request.json()
+        offer = RTCSessionDescription(sdp=body["sdp"], type=body["type"])
+        pc = RTCPeerConnection()
+        rec: Any = None
+        _pcs.add(pc)
+
+        @pc.on("track")
+        def on_track(track: Any) -> None:
+            nonlocal rec
+            if track.kind == "audio" and r_local is not None:
+                rec = _AudioRec(r_local.subscribe(track))
+                asyncio.ensure_future(rec.start())
+
+        @pc.on("connectionstatechange")
+        async def on_state() -> None:
+            if pc.connectionState in ("failed", "closed"):
+                await pc.close()
+                _pcs.discard(pc)
+
+        pc.createDataChannel("results")
+
+        @pc.on("datachannel")
+        def on_dc(dc: Any) -> None:
+            @dc.on("message")
+            async def on_msg(m: str) -> None:
+                if m == "process" and rec:
+                    rec.stop()
+                    async for chunk in _pipeline_stream(rec.wav(), ""):
+                        dc.send(json.dumps(chunk))
+
+        await pc.setRemoteDescription(offer)
+        ans = await pc.createAnswer()
+        await pc.setLocalDescription(ans)
+        return JSONResponse({
+            "sdp": pc.localDescription.sdp,
+            "type": pc.localDescription.type,
+        })
+
+else:
+    @app.post("/api/webrtc/offer")
+    async def webrtc_unavailable():
+        raise HTTPException(501, "aiortc not installed")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ENTRY POINT
+# ─────────────────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    import sys
+    import uvicorn
+    _root = os.path.dirname(os.path.abspath(__file__))
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
+    print("http://127.0.0.1:8000")
+    uvicorn.run("app:app", host="0.0.0.0", port=8000,
+                reload=False, access_log=False, log_level="info")

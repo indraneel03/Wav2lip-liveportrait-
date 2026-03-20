@@ -1,0 +1,1 @@
+{"error":{"message":"Validation Error(s):\n- model: Input should be 'bulbul:v2', 'bulbul:v3-beta' or 'bulbul:v3'","code":"invalid_request_error","request_id":"20260317_b5347af0-89ed-4e86-86cd-b351330c1065"}}

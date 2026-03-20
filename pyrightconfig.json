@@ -1,0 +1,6 @@
+{
+  "venvPath": ".",
+  "venv": "venv",
+  "extraPaths": ["LivePortrait", "Wav2Lip"],
+  "reportMissingImports": "warning"
+}

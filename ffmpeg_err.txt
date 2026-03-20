@@ -1,0 +1,36 @@
+ffmpeg version 7.1.1-full_build-www.gyan.dev Copyright (c) 2000-2025 the FFmpeg developers
+  built with gcc 14.2.0 (Rev1, Built by MSYS2 project)
+  configuration: --enable-gpl --enable-version3 --enable-static --disable-w32threads --disable-autodetect --enable-fontconfig --enable-iconv --enable-gnutls --enable-lcms2 --enable-libxml2 --enable-gmp --enable-bzlib --enable-lzma --enable-libsnappy --enable-zlib --enable-librist --enable-libsrt --enable-libssh --enable-libzmq --enable-avisynth --enable-libbluray --enable-libcaca --enable-libdvdnav --enable-libdvdread --enable-sdl2 --enable-libaribb24 --enable-libaribcaption --enable-libdav1d --enable-libdavs2 --enable-libopenjpeg --enable-libquirc --enable-libuavs3d --enable-libxevd --enable-libzvbi --enable-libqrencode --enable-librav1e --enable-libsvtav1 --enable-libvvenc --enable-libwebp --enable-libx264 --enable-libx265 --enable-libxavs2 --enable-libxeve --enable-libxvid --enable-libaom --enable-libjxl --enable-libvpx --enable-mediafoundation --enable-libass --enable-frei0r --enable-libfreetype --enable-libfribidi --enable-libharfbuzz --enable-liblensfun --enable-libvidstab --enable-libvmaf --enable-libzimg --enable-amf --enable-cuda-llvm --enable-cuvid --enable-dxva2 --enable-d3d11va --enable-d3d12va --enable-ffnvcodec --enable-libvpl --enable-nvdec --enable-nvenc --enable-vaapi --enable-libshaderc --enable-vulkan --enable-libplacebo --enable-opencl --enable-libcdio --enable-libgme --enable-libmodplug --enable-libopenmpt --enable-libopencore-amrwb --enable-libmp3lame --enable-libshine --enable-libtheora --enable-libtwolame --enable-libvo-amrwbenc --enable-libcodec2 --enable-libilbc --enable-libgsm --enable-liblc3 --enable-libopencore-amrnb --enable-libopus --enable-libspeex --enable-libvorbis --enable-ladspa --enable-libbs2b --enable-libflite --enable-libmysofa --enable-librubberband --enable-libsoxr --enable-chromaprint
+  libavutil      59. 39.100 / 59. 39.100
+  libavcodec     61. 19.101 / 61. 19.101
+  libavformat    61.  7.100 / 61.  7.100
+  libavdevice    61.  3.100 / 61.  3.100
+  libavfilter    10.  4.100 / 10.  4.100
+  libswscale      8.  3.100 /  8.  3.100
+  libswresample   5.  3.100 /  5.  3.100
+  libpostproc    58.  3.100 / 58.  3.100
+Input #0, rawvideo, from 'pipe:0':
+  Duration: N/A, start: 0.000000, bitrate: 157286 kb/s
+  Stream #0:0: Video: rawvideo (BGR[24] / 0x18524742), bgr24, 512x512, 157286 kb/s, 25 tbr, 25 tbn
+[f32le @ 0000016f20a50880] Estimating duration from bitrate, this may be inaccurate
+[aist#1:0/pcm_f32le @ 0000016f205e6a00] Guessed Channel Layout: mono
+Input #1, f32le, from 'aud.tmp':
+  Duration: 00:00:02.00, bitrate: 768 kb/s
+  Stream #1:0: Audio: pcm_f32le, 24000 Hz, mono, flt, 768 kb/s
+[out#0/mp4 @ 0000016f205ecd80] Codec AVOption sc_threshold (Scene change threshold) has not been used for any stream. The most likely reason is either wrong type (e.g. a video option with no video streams) or that it is a private option of some decoder which was not actually used for any stream.
+Stream mapping:
+  Stream #0:0 -> #0:0 (rawvideo (native) -> h264 (h264_nvenc))
+  Stream #1:0 -> #0:1 (pcm_f32le (native) -> aac (native))
+[h264_nvenc @ 0000016f2060f8c0] Driver does not support the required nvenc API version. Required: 13.0 Found: 12.2
+[h264_nvenc @ 0000016f2060f8c0] The minimum required Nvidia driver for nvenc is (unknown) or newer
+[vost#0:0/h264_nvenc @ 0000016f205c6980] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.
+[vf#0:0 @ 0000016f2062b840] Error sending frames to consumers: Function not implemented
+[vf#0:0 @ 0000016f2062b840] Task finished with error code: -40 (Function not implemented)
+[vf#0:0 @ 0000016f2062b840] Terminating thread with return code -40 (Function not implemented)
+[vost#0:0/h264_nvenc @ 0000016f205c6980] Could not open encoder before EOF
+[vost#0:0/h264_nvenc @ 0000016f205c6980] Task finished with error code: -22 (Invalid argument)
+[vost#0:0/h264_nvenc @ 0000016f205c6980] Terminating thread with return code -22 (Invalid argument)
+[out#0/mp4 @ 0000016f205ecd80] Nothing was written into output file, because at least one of its streams received no packets.
+frame=    0 fps=0.0 q=0.0 Lsize=       0KiB time=N/A bitrate=N/A speed=N/A    
+[aac @ 0000016f206300c0] Qavg: 65536.000
+Conversion failed!

@@ -1,0 +1,1 @@
+{"error":{"message":"body.model : Value error, Input 'sarvam-1' should be one of sarvam-m, sarvam-30b, sarvam-30b-16k, sarvam-105b, sarvam-105b-32k","code":"invalid_request_error","request_id":"20260317_fc3f2b0d-4646-4e29-a8de-08c5d8b71ebe"}}

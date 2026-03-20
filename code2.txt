@@ -1,0 +1,849 @@
+"""
+Combined Wav2Lip + LivePortrait lip-sync service.
+
+Pipeline:
+  1. Wav2Lip: avatar face + TTS audio -> lip-synced frames (accurate mouth shapes)
+  2. LivePortrait: Use Wav2Lip output as *driving video* + original avatar as *source*
+     -> high-quality animated output with stitching & paste-back
+
+Wav2Lip handles the hard part: audio -> lip movements.
+LivePortrait handles quality: motion transfer with better rendering.
+"""
+import os
+import sys
+import uuid
+import shutil
+import logging
+import asyncio
+import threading
+import warnings
+from queue import Queue
+from typing import Any, Iterator, Mapping
+
+import cv2
+import numpy as np
+import torch
+import soundfile as sf
+from scipy import signal
+import torchaudio
+
+from config import (
+    LIVEPORTRAIT_DIR,
+    WAV2LIP_DIR,
+    WAV2LIP_CHECKPOINT,
+    AVATAR_VIDEO_PATH,
+    OUTPUTS_DIR,
+    TEMP_AUDIO_DIR,
+)
+
+# Add library paths (append to avoid shadowing our app.py)
+if WAV2LIP_DIR not in sys.path:
+    sys.path.append(WAV2LIP_DIR)
+if LIVEPORTRAIT_DIR not in sys.path:
+    sys.path.append(LIVEPORTRAIT_DIR)
+
+# Wav2Lip imports
+from models import Wav2Lip as Wav2LipModel  # type: ignore[import-untyped]
+import face_detection  # type: ignore[import-untyped]
+
+# LivePortrait imports
+from src.config.inference_config import InferenceConfig  # type: ignore[import-untyped]
+from src.config.crop_config import CropConfig  # type: ignore[import-untyped]
+from src.live_portrait_wrapper import LivePortraitWrapper  # type: ignore[import-untyped]
+from src.utils.cropper import Cropper  # type: ignore[import-untyped]
+from src.utils.camera import get_rotation_matrix  # type: ignore[import-untyped]
+from src.utils.crop import prepare_paste_back, paste_back  # type: ignore[import-untyped]
+from src.utils.video import images2video, add_audio_to_video  # type: ignore[import-untyped]
+from src.utils.io import resize_to_limit  # type: ignore[import-untyped]
+
+logger = logging.getLogger(__name__)
+
+# Wav2Lip constants
+WAV2LIP_IMG_SIZE = 96
+WAV2LIP_MEL_STEP_SIZE = 16
+WAV2LIP_BATCH_SIZE = 32
+WAV2LIP_SAMPLE_RATE = 16000
+WAV2LIP_N_FFT = 800
+WAV2LIP_HOP_SIZE = 200
+WAV2LIP_WIN_SIZE = 800
+WAV2LIP_NUM_MELS = 80
+WAV2LIP_FMIN = 55
+WAV2LIP_FMAX = 7600
+WAV2LIP_REF_LEVEL_DB = 20
+WAV2LIP_MIN_LEVEL_DB = -100
+WAV2LIP_PREEMPH = 0.97
+WAV2LIP_MAX_ABS = 4.0
+
+# Runtime speed tuning
+LIVEPORTRAIT_SKIP_DRIVING_CROP = False
+
+# ── Global state: preloaded on startup ─────────────────────────────
+# Wav2Lip model
+_wav2lip_model: Wav2LipModel | None = None
+_face_detector: Any = None
+
+# LivePortrait model + cached avatar tensors
+_wrapper: LivePortraitWrapper | None = None
+_cropper: Cropper | None = None
+_inf_cfg: InferenceConfig | None = None
+_crop_cfg: CropConfig | None = None
+
+_f_s: torch.Tensor | None = None           # appearance feature volume
+_x_s: torch.Tensor | None = None           # transformed source keypoints
+_x_s_info: dict | None = None              # source kp info dict
+_R_s: torch.Tensor | None = None           # source rotation matrix
+_source_rgb: np.ndarray | None = None      # original source image (for paste-back)
+_crop_info: dict | None = None             # crop info for paste-back
+_mask_ori_float: np.ndarray | None = None  # paste-back mask
+
+# Avatar first frame (for Wav2Lip face detection)
+_avatar_frame_bgr: np.ndarray | None = None
+_preload_lock = threading.Lock()
+
+
+def preload_models() -> None:
+    """
+    Load both Wav2Lip AND LivePortrait models into GPU VRAM,
+    and pre-process the avatar video's first frame.
+    Call once at application startup.
+    """
+    with _preload_lock:
+        if _is_ready():
+            return
+        _load_wav2lip()
+        _load_liveportrait()
+        logger.info("[LipSync] All models preloaded to GPU.")
+
+
+def _load_wav2lip() -> None:
+    """Load Wav2Lip GAN model + s3fd face detector onto GPU."""
+    global _wav2lip_model, _face_detector, _avatar_frame_bgr
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    logger.info(f"[Wav2Lip] Loading model from {WAV2LIP_CHECKPOINT} on {device}...")
+
+    model = Wav2LipModel()
+    checkpoint = _load_checkpoint(WAV2LIP_CHECKPOINT, device)
+
+    # Handle both regular checkpoint dicts and TorchScript models
+    if isinstance(checkpoint, dict) and "state_dict" in checkpoint:
+        raw_state = checkpoint["state_dict"]
+        if not isinstance(raw_state, Mapping):
+            raise RuntimeError(f"Invalid state_dict payload type: {type(raw_state)}")
+        state = _normalize_state_dict(raw_state)
+    elif isinstance(checkpoint, torch.nn.Module):
+        state = _normalize_state_dict(checkpoint.state_dict())
+    else:
+        state_dict_fn = getattr(checkpoint, "state_dict", None)
+        if callable(state_dict_fn):
+            state_obj = state_dict_fn()
+            if not isinstance(state_obj, Mapping):
+                raise RuntimeError(f"Unknown state_dict() return type: {type(state_obj)}")
+            state = _normalize_state_dict(state_obj)
+        else:
+            raise RuntimeError(f"Unknown checkpoint format: {type(checkpoint)}")
+    model.load_state_dict(state)
+    _wav2lip_model = model.to(device).eval()
+
+    # Pre-load face detector
+    _face_detector = face_detection.FaceAlignment(
+        face_detection.LandmarksType._2D,
+        flip_input=False,
+        device=device,
+    )
+
+    # Read avatar first frame
+    if not os.path.exists(AVATAR_VIDEO_PATH):
+        raise FileNotFoundError(f"Avatar video not found: {AVATAR_VIDEO_PATH}")
+
+    cap = cv2.VideoCapture(AVATAR_VIDEO_PATH)
+    ret, frame_bgr = cap.read()
+    cap.release()
+    if not ret:
+        raise RuntimeError("Failed to read first frame from avatar video")
+    _avatar_frame_bgr = frame_bgr
+    logger.info("[Wav2Lip] Model loaded.")
+
+
+def _load_checkpoint(path: str, device: str) -> Any:
+    """Load checkpoint with TorchScript-first strategy to avoid torch.load script warnings."""
+    map_location = device if device == "cpu" else None
+    try:
+        if map_location is None:
+            ckpt = torch.jit.load(path)
+        else:
+            ckpt = torch.jit.load(path, map_location=map_location)
+        logger.info("[Wav2Lip] Checkpoint loaded via torch.jit.load")
+        return ckpt
+    except Exception:
+        pass
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=".*received a zip file that looks like a TorchScript archive.*",
+            category=UserWarning,
+        )
+        if device == "cuda":
+            return torch.load(path, weights_only=False)
+        return torch.load(path, map_location="cpu", weights_only=False)
+
+
+def _normalize_state_dict(raw_state: Mapping[Any, Any]) -> dict[str, Any]:
+    normalized: dict[str, Any] = {}
+    for key, value in raw_state.items():
+        if not isinstance(key, str):
+            continue
+        normalized[key.replace("module.", "")] = value
+    if not normalized:
+        raise RuntimeError("State dict is empty after normalization")
+    return normalized
+
+
+def _load_liveportrait() -> None:
+    """Load LivePortrait models + pre-process avatar source."""
+    global _wrapper, _cropper, _inf_cfg, _crop_cfg
+    global _f_s, _x_s, _x_s_info, _R_s
+    global _source_rgb, _crop_info, _mask_ori_float
+
+    logger.info("[LivePortrait] Loading models to GPU...")
+
+    _inf_cfg = InferenceConfig(
+        flag_force_cpu=False,
+        flag_pasteback=True,
+        flag_do_crop=True,
+        flag_stitching=True,
+        flag_relative_motion=True,
+        flag_use_half_precision=True,
+        device_id=0,
+    )
+    _crop_cfg = CropConfig()
+    _wrapper = LivePortraitWrapper(inference_cfg=_inf_cfg)
+    _cropper = Cropper(crop_cfg=_crop_cfg)
+    logger.info("[LivePortrait] Models loaded.")
+
+    # Pre-process avatar source (first frame)
+    assert _avatar_frame_bgr is not None, "Call _load_wav2lip first"
+    source_rgb = cv2.cvtColor(_avatar_frame_bgr, cv2.COLOR_BGR2RGB)
+    source_rgb = resize_to_limit(source_rgb, _inf_cfg.source_max_dim, _inf_cfg.source_division)
+    _source_rgb = source_rgb
+
+    crop_result = _cropper.crop_source_image(source_rgb, _crop_cfg)
+    if crop_result is None:
+        raise RuntimeError("No face detected in avatar first frame!")
+    # Ensure M_o2c exists for the animate_batch optimization
+    if "M_c2o" in crop_result and "M_o2c" not in crop_result:
+        crop_result["M_o2c"] = cv2.invertAffineTransform(crop_result["M_c2o"])
+    _crop_info = crop_result
+    img_crop_256 = crop_result["img_crop_256x256"]
+
+    I_s = _wrapper.prepare_source(img_crop_256)
+    _x_s_info = _wrapper.get_kp_info(I_s)
+    _R_s = get_rotation_matrix(_x_s_info["pitch"], _x_s_info["yaw"], _x_s_info["roll"])
+    _f_s = _wrapper.extract_feature_3d(I_s)
+    _x_s = _wrapper.transform_keypoint(_x_s_info)
+
+    _mask_ori_float = prepare_paste_back(
+        _inf_cfg.mask_crop,
+        _crop_info["M_c2o"],
+        dsize=(source_rgb.shape[1], source_rgb.shape[0]),
+    )
+    logger.info("[LivePortrait] Avatar cached on GPU.")
+
+
+def _is_ready() -> bool:
+    return _wav2lip_model is not None and _wrapper is not None and _f_s is not None
+
+
+def get_preload_status() -> dict[str, bool]:
+    """Return model/avatar preload readiness for frontend health checks."""
+    return {
+        "wav2lip_loaded": _wav2lip_model is not None,
+        "liveportrait_loaded": _wrapper is not None,
+        "avatar_cached": _f_s is not None and _avatar_frame_bgr is not None,
+        "ready": _is_ready(),
+    }
+
+
+async def generate_lipsync_video(audio_bytes: bytes) -> str:
+    """
+    Generate a lip-synced avatar video from TTS audio bytes.
+
+    Pipeline:
+      1. Wav2Lip: avatar image + audio -> lip-synced frames
+      2. LivePortrait: lip-synced frames (driving) + avatar (source) -> HQ output
+
+    Returns: path to the output .mp4 file.
+    """
+    if not _is_ready():
+        preload_models()
+    if not _is_ready():
+        raise RuntimeError("Models not loaded. Preload failed.")
+
+    job_id = uuid.uuid4().hex[:8]
+    audio_path = os.path.join(TEMP_AUDIO_DIR, f"{job_id}.wav")
+    with open(audio_path, "wb") as f:
+        f.write(audio_bytes)
+
+    output_dir = os.path.join(OUTPUTS_DIR, job_id)
+    os.makedirs(output_dir, exist_ok=True)
+
+    loop = asyncio.get_event_loop()
+    wfp = await loop.run_in_executor(None, _run_combined_pipeline, audio_path, output_dir, job_id)
+
+    if os.path.exists(audio_path):
+        os.remove(audio_path)
+    return wfp
+
+
+# ═══════════════════════════════════════════════════════════════════
+# STAGE 1: WAV2LIP — audio -> lip-synced frames
+# ═══════════════════════════════════════════════════════════════════
+
+def _wav2lip_generate(audio_path: str) -> list[np.ndarray]:
+    """
+    Run Wav2Lip inference: avatar face + audio -> list of BGR frames
+    with lips synced to the audio.
+    """
+    model = _wav2lip_model
+    detector = _face_detector
+    avatar_bgr = _avatar_frame_bgr
+    assert model is not None and detector is not None and avatar_bgr is not None
+
+    device = next(model.parameters()).device
+
+    # Use the avatar as a static face (single image)
+    face_frame = avatar_bgr.copy()
+
+    # Load audio & compute Wav2Lip-compatible mel spectrogram.
+    wav = _load_wav_mono(audio_path, WAV2LIP_SAMPLE_RATE)
+    mel = _melspectrogram(wav)
+    if np.isnan(mel.reshape(-1)).sum() > 0:
+        raise ValueError("Mel spectrogram contains NaN")
+
+    fps = 25.0
+    mel_idx_multiplier = 80.0 / fps
+    mel_chunks: list[np.ndarray] = []
+    i = 0
+    while True:
+        start_idx = int(i * mel_idx_multiplier)
+        if start_idx + WAV2LIP_MEL_STEP_SIZE > mel.shape[1]:
+            mel_chunks.append(mel[:, mel.shape[1] - WAV2LIP_MEL_STEP_SIZE:])
+            break
+        mel_chunks.append(mel[:, start_idx: start_idx + WAV2LIP_MEL_STEP_SIZE])
+        i += 1
+
+    n_frames = len(mel_chunks)
+    logger.info(f"[Wav2Lip] Audio -> {n_frames} mel chunks at {fps} fps")
+
+    # Detect face in avatar (static image -> detect once)
+    predictions = detector.get_detections_for_batch(np.array([face_frame]))
+    rect = predictions[0]
+    if rect is None:
+        raise RuntimeError("Wav2Lip: No face detected in avatar image")
+
+    pady1, pady2, padx1, padx2 = 0, 10, 0, 0
+    y1 = max(0, rect[1] - pady1)
+    y2 = min(face_frame.shape[0], rect[3] + pady2)
+    x1 = max(0, rect[0] - padx1)
+    x2 = min(face_frame.shape[1], rect[2] + padx2)
+
+    face_crop = face_frame[y1:y2, x1:x2]
+    face_resized = cv2.resize(face_crop, (WAV2LIP_IMG_SIZE, WAV2LIP_IMG_SIZE))
+    coords = (y1, y2, x1, x2)
+
+    # Run Wav2Lip in batches
+    output_frames: list[np.ndarray] = []
+    img_batch: list[np.ndarray] = []
+    mel_batch: list[np.ndarray] = []
+
+    for mel_chunk in mel_chunks:
+        img_batch.append(face_resized)
+        mel_batch.append(mel_chunk)
+
+        if len(img_batch) >= WAV2LIP_BATCH_SIZE:
+            batch_out = _wav2lip_forward_batch(model, device, img_batch, mel_batch, face_frame, coords)
+            output_frames.extend(batch_out)
+            img_batch, mel_batch = [], []
+
+    if img_batch:
+        batch_out = _wav2lip_forward_batch(model, device, img_batch, mel_batch, face_frame, coords)
+        output_frames.extend(batch_out)
+
+    logger.info(f"[Wav2Lip] Generated {len(output_frames)} lip-synced frames")
+    return output_frames
+
+
+def _wav2lip_iter_batches(audio_path: str) -> Iterator[list[np.ndarray]]:
+    """
+    Streaming Wav2Lip inference:
+    Yield lip-synced BGR frame batches continuously instead of one big list.
+    """
+    model = _wav2lip_model
+    detector = _face_detector
+    avatar_bgr = _avatar_frame_bgr
+    assert model is not None and detector is not None and avatar_bgr is not None
+
+    device = next(model.parameters()).device
+    face_frame = avatar_bgr.copy()
+
+    wav = _load_wav_mono(audio_path, WAV2LIP_SAMPLE_RATE)
+    mel = _melspectrogram(wav)
+    if np.isnan(mel.reshape(-1)).sum() > 0:
+        raise ValueError("Mel spectrogram contains NaN")
+
+    fps = 25.0
+    mel_idx_multiplier = 80.0 / fps
+    mel_chunks: list[np.ndarray] = []
+    i = 0
+    while True:
+        start_idx = int(i * mel_idx_multiplier)
+        if start_idx + WAV2LIP_MEL_STEP_SIZE > mel.shape[1]:
+            mel_chunks.append(mel[:, mel.shape[1] - WAV2LIP_MEL_STEP_SIZE:])
+            break
+        mel_chunks.append(mel[:, start_idx: start_idx + WAV2LIP_MEL_STEP_SIZE])
+        i += 1
+
+    n_frames = len(mel_chunks)
+    logger.info(f"[Wav2Lip] Audio -> {n_frames} mel chunks at {fps} fps")
+
+    predictions = detector.get_detections_for_batch(np.array([face_frame]))
+    rect = predictions[0]
+    if rect is None:
+        raise RuntimeError("Wav2Lip: No face detected in avatar image")
+
+    pady1, pady2, padx1, padx2 = 0, 10, 0, 0
+    y1 = max(0, rect[1] - pady1)
+    y2 = min(face_frame.shape[0], rect[3] + pady2)
+    x1 = max(0, rect[0] - padx1)
+    x2 = min(face_frame.shape[1], rect[2] + padx2)
+
+    face_crop = face_frame[y1:y2, x1:x2]
+    face_resized = cv2.resize(face_crop, (WAV2LIP_IMG_SIZE, WAV2LIP_IMG_SIZE))
+    coords = (y1, y2, x1, x2)
+
+    img_batch: list[np.ndarray] = []
+    mel_batch: list[np.ndarray] = []
+    produced = 0
+
+    for mel_chunk in mel_chunks:
+        img_batch.append(face_resized)
+        mel_batch.append(mel_chunk)
+        if len(img_batch) >= WAV2LIP_BATCH_SIZE:
+            out_batch = _wav2lip_forward_batch(model, device, img_batch, mel_batch, face_frame, coords)
+            produced += len(out_batch)
+            yield out_batch
+            img_batch, mel_batch = [], []
+
+    if img_batch:
+        out_batch = _wav2lip_forward_batch(model, device, img_batch, mel_batch, face_frame, coords)
+        produced += len(out_batch)
+        yield out_batch
+
+    logger.info(f"[Wav2Lip] Generated {produced} lip-synced frames")
+
+
+def _load_wav_mono(path: str, target_sr: int) -> np.ndarray:
+    """Read waveform and resample to target sample rate."""
+    wav_raw, sr = sf.read(path, dtype="float32", always_2d=False)
+    wav = np.asarray(wav_raw, dtype=np.float32)
+    if wav.ndim > 1:
+        wav = wav.mean(axis=1)
+    if sr != target_sr:
+        wav_t = torch.from_numpy(wav).float()
+        wav_t = torchaudio.functional.resample(wav_t, sr, target_sr)
+        wav = wav_t.cpu().numpy()
+    return wav
+
+
+def _normalize_mel(S: np.ndarray) -> np.ndarray:
+    return np.clip(
+        (2 * WAV2LIP_MAX_ABS) * ((S - WAV2LIP_MIN_LEVEL_DB) / (-WAV2LIP_MIN_LEVEL_DB)) - WAV2LIP_MAX_ABS,
+        -WAV2LIP_MAX_ABS,
+        WAV2LIP_MAX_ABS,
+    )
+
+
+def _melspectrogram(wav: np.ndarray) -> np.ndarray:
+    """Wav2Lip-compatible mel extraction without librosa import side effects."""
+    wav = np.asarray(signal.lfilter([1, -WAV2LIP_PREEMPH], [1], wav), dtype=np.float32)
+    wav_t = torch.from_numpy(wav).float()
+
+    mel_transform = torchaudio.transforms.MelSpectrogram(
+        sample_rate=WAV2LIP_SAMPLE_RATE,
+        n_fft=WAV2LIP_N_FFT,
+        win_length=WAV2LIP_WIN_SIZE,
+        hop_length=WAV2LIP_HOP_SIZE,
+        f_min=WAV2LIP_FMIN,
+        f_max=WAV2LIP_FMAX,
+        n_mels=WAV2LIP_NUM_MELS,
+        power=1.0,
+        center=True,
+        norm="slaney",
+        mel_scale="slaney",
+    )
+    S = mel_transform(wav_t).cpu().numpy()
+    min_level = np.exp(WAV2LIP_MIN_LEVEL_DB / 20 * np.log(10))
+    S = 20 * np.log10(np.maximum(min_level, S)) - WAV2LIP_REF_LEVEL_DB
+    return _normalize_mel(S)
+
+
+def _wav2lip_forward_batch(
+    model: torch.nn.Module,
+    device: torch.device,
+    img_batch: list[np.ndarray],
+    mel_batch: list[np.ndarray],
+    full_frame: np.ndarray,
+    coords: tuple[int, int, int, int],
+) -> list[np.ndarray]:
+    """Run one batch through Wav2Lip and paste results back into frames."""
+    y1, y2, x1, x2 = coords
+    imgs = np.asarray(img_batch)
+    mels = np.asarray(mel_batch)
+
+    # Mask lower half of face (Wav2Lip convention)
+    img_masked = imgs.copy()
+    img_masked[:, WAV2LIP_IMG_SIZE // 2:, :] = 0
+
+    img_input = np.concatenate((img_masked, imgs), axis=3) / 255.0
+    mel_input = mels.reshape(len(mels), mels.shape[1], mels.shape[2], 1)
+
+    img_t = torch.FloatTensor(np.transpose(img_input, (0, 3, 1, 2))).to(device)
+    mel_t = torch.FloatTensor(np.transpose(mel_input, (0, 3, 1, 2))).to(device)
+
+    with torch.no_grad():
+        pred = model(mel_t, img_t)
+
+    pred_np = pred.cpu().numpy().transpose(0, 2, 3, 1) * 255.0
+    results: list[np.ndarray] = []
+    for p in pred_np:
+        frame = full_frame.copy()
+        p_resized = cv2.resize(p.astype(np.uint8), (x2 - x1, y2 - y1))
+        frame[y1:y2, x1:x2] = p_resized
+        results.append(frame)
+    return results
+
+
+# ═══════════════════════════════════════════════════════════════════
+# STAGE 2: LIVEPORTRAIT — lip-synced frames (driving) -> HQ animation
+# ═══════════════════════════════════════════════════════════════════
+
+def _liveportrait_animate(driving_bgr_frames: list[np.ndarray]) -> list[np.ndarray]:
+    """
+    Use LivePortrait to transfer motion from Wav2Lip-generated driving
+    frames onto the original avatar source with high-quality rendering.
+    """
+    wrapper = _wrapper
+    cropper = _cropper
+    inf_cfg = _inf_cfg
+    x_s_info = _x_s_info
+    f_s = _f_s
+    x_s = _x_s
+    R_s = _R_s
+    assert wrapper is not None and cropper is not None
+    assert inf_cfg is not None and x_s_info is not None
+    assert f_s is not None and x_s is not None and R_s is not None
+
+    device = wrapper.device
+
+    # Convert BGR driving frames to RGB
+    driving_rgb_lst = [f[..., ::-1] for f in driving_bgr_frames]
+
+    # Crop driving video faces
+    if LIVEPORTRAIT_SKIP_DRIVING_CROP:
+        driving_rgb_crop_lst = driving_rgb_lst
+    else:
+        ret_d = cropper.crop_driving_video(driving_rgb_lst)
+        driving_rgb_crop_lst = ret_d["frame_crop_lst"]
+    driving_rgb_crop_256_lst = [cv2.resize(f, (256, 256)) for f in driving_rgb_crop_lst]
+
+    n_frames = len(driving_rgb_crop_256_lst)
+    logger.info(f"[LivePortrait] Animating {n_frames} driving frames...")
+
+    # Prepare driving tensors
+    I_d_lst = wrapper.prepare_videos(driving_rgb_crop_256_lst)
+
+    # Extract motion from each driving frame
+    I_p_lst: list[np.ndarray] = []
+    I_p_pstbk_lst: list[np.ndarray] = []
+    R_d_0: torch.Tensor | None = None
+    x_d_0_info: dict | None = None
+    x_c_s = x_s_info["kp"]
+
+    for i in range(n_frames):
+        I_i = I_d_lst[i]
+        x_d_i_info = wrapper.get_kp_info(I_i)
+        R_d_i = get_rotation_matrix(x_d_i_info["pitch"], x_d_i_info["yaw"], x_d_i_info["roll"])
+
+        if i == 0:
+            R_d_0 = R_d_i
+            x_d_0_info = {k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in x_d_i_info.items()}
+
+        assert R_d_0 is not None and x_d_0_info is not None
+
+        # Relative motion transfer
+        if inf_cfg.flag_relative_motion:
+            R_new = (R_d_i @ R_d_0.permute(0, 2, 1)) @ R_s
+            # For Wav2Lip (same identity), use absolute expression to avoid initial-frame latching artifacts
+            delta_new = x_d_i_info["exp"]
+            scale_new = x_s_info["scale"] * (x_d_i_info["scale"] / x_d_0_info["scale"])
+            t_new = x_s_info["t"] + (x_d_i_info["t"] - x_d_0_info["t"])
+        else:
+            R_new = R_d_i
+            delta_new = x_d_i_info["exp"]
+            scale_new = x_s_info["scale"]
+            t_new = x_d_i_info["t"]
+
+        t_new[..., 2].fill_(0)
+        x_d_i_new = scale_new * (x_c_s @ R_new + delta_new) + t_new
+
+        if inf_cfg.flag_stitching:
+            x_d_i_new = wrapper.stitching(x_s, x_d_i_new)
+
+        x_d_i_new = x_s + (x_d_i_new - x_s) * inf_cfg.driving_multiplier
+
+        ret_dct = wrapper.warp_decode(f_s, x_s, x_d_i_new)
+        I_p_i = wrapper.parse_output(ret_dct["out"])[0]  # type: ignore[index]
+        I_p_lst.append(I_p_i)
+
+        # Paste back onto original resolution
+        if inf_cfg.flag_pasteback and _crop_info is not None and _mask_ori_float is not None and _source_rgb is not None:
+            I_p_pstbk = paste_back(I_p_i, _crop_info["M_c2o"], _source_rgb, _mask_ori_float)
+            I_p_pstbk_lst.append(I_p_pstbk)
+
+    logger.info(f"[LivePortrait] Animated {len(I_p_lst)} frames")
+    return I_p_pstbk_lst if I_p_pstbk_lst else I_p_lst
+
+
+class _LivePortraitBatchAnimator:
+    """
+    Stateful LivePortrait animator for streaming batches.
+    Keeps initial driving pose state (R_d_0/x_d_0_info) across batches.
+    """
+
+    def __init__(self) -> None:
+        wrapper = _wrapper
+        cropper = _cropper
+        inf_cfg = _inf_cfg
+        x_s_info = _x_s_info
+        f_s = _f_s
+        x_s = _x_s
+        R_s = _R_s
+        assert wrapper is not None and cropper is not None
+        assert inf_cfg is not None and x_s_info is not None
+        assert f_s is not None and x_s is not None and R_s is not None
+
+        self.wrapper = wrapper
+        self.cropper = cropper
+        self.inf_cfg = inf_cfg
+        self.x_s_info = x_s_info
+        self.f_s = f_s
+        self.x_s = x_s
+        self.R_s = R_s
+        self.R_d_0: torch.Tensor | None = None
+        self.x_d_0_info: dict | None = None
+
+    def animate_batch(self, driving_bgr_frames: list[np.ndarray]) -> list[np.ndarray]:
+        if not driving_bgr_frames:
+            return []
+
+        # Convert BGR (OpenCV) -> RGB (LivePortrait)
+        driving_rgb_lst = [f[..., ::-1] for f in driving_bgr_frames]
+
+        if LIVEPORTRAIT_SKIP_DRIVING_CROP:
+            driving_rgb_crop_lst = driving_rgb_lst
+        else:
+            # This is the correct path for lip-sync, ensuring driving frames are cropped
+            # to match the source, preventing "floating mouth" artifacts.
+            ret_d = self.cropper.crop_driving_video(driving_rgb_lst)
+            driving_rgb_crop_lst = ret_d["frame_crop_lst"]
+        driving_rgb_crop_256_lst = [cv2.resize(f, (256, 256)) for f in driving_rgb_crop_lst]
+
+        I_d_lst = self.wrapper.prepare_videos(driving_rgb_crop_256_lst)
+
+        out_frames: list[np.ndarray] = []
+        x_c_s = self.x_s_info["kp"]
+
+        for I_i in I_d_lst:
+            x_d_i_info = self.wrapper.get_kp_info(I_i)
+            R_d_i = get_rotation_matrix(x_d_i_info["pitch"], x_d_i_info["yaw"], x_d_i_info["roll"])
+
+            if self.R_d_0 is None or self.x_d_0_info is None:
+                self.R_d_0 = R_d_i
+                self.x_d_0_info = {
+                    k: v.clone() if isinstance(v, torch.Tensor) else v
+                    for k, v in x_d_i_info.items()
+                }
+
+            assert self.R_d_0 is not None and self.x_d_0_info is not None
+
+            if self.inf_cfg.flag_relative_motion:
+                R_new = (R_d_i @ self.R_d_0.permute(0, 2, 1)) @ self.R_s
+                # For Wav2Lip (same identity), use absolute expression to avoid initial-frame latching artifacts
+                delta_new = x_d_i_info["exp"]
+                scale_new = self.x_s_info["scale"] * (x_d_i_info["scale"] / self.x_d_0_info["scale"])
+                t_new = self.x_s_info["t"] + (x_d_i_info["t"] - self.x_d_0_info["t"])
+            else:
+                R_new = R_d_i
+                delta_new = x_d_i_info["exp"]
+                scale_new = self.x_s_info["scale"]
+                t_new = x_d_i_info["t"]
+
+            t_new[..., 2].fill_(0)
+            x_d_i_new = scale_new * (x_c_s @ R_new + delta_new) + t_new
+
+            if self.inf_cfg.flag_stitching:
+                x_d_i_new = self.wrapper.stitching(self.x_s, x_d_i_new)
+            x_d_i_new = self.x_s + (x_d_i_new - self.x_s) * self.inf_cfg.driving_multiplier
+
+            ret_dct = self.wrapper.warp_decode(self.f_s, self.x_s, x_d_i_new)
+            I_p_i = self.wrapper.parse_output(ret_dct["out"])[0]  # type: ignore[index]
+
+            if (
+                self.inf_cfg.flag_pasteback
+                and _crop_info is not None
+                and _mask_ori_float is not None
+                and _source_rgb is not None
+            ):
+                I_p_i = paste_back(I_p_i, _crop_info["M_c2o"], _source_rgb, _mask_ori_float)
+            out_frames.append(I_p_i)
+
+        return out_frames
+
+
+def _get_mp4v_fourcc() -> int:
+    mod_fn = getattr(cv2, "VideoWriter_fourcc", None)
+    if callable(mod_fn):
+        value = mod_fn(*"mp4v")
+        if isinstance(value, (int, np.integer)):
+            return int(value)
+    cls_fn = getattr(cv2.VideoWriter, "fourcc", None)
+    if callable(cls_fn):
+        value = cls_fn(*"mp4v")
+        if isinstance(value, (int, np.integer)):
+            return int(value)
+    return int.from_bytes(b"mp4v", byteorder="little", signed=False)
+
+
+def _run_streaming_pipeline(audio_path: str, wfp: str) -> int:
+    """
+    Low-latency pipeline:
+    Wav2Lip batch -> LivePortrait batch -> write MP4 batch.
+    Uses a background thread for writing to disk to avoid blocking inference.
+    """
+    writer: cv2.VideoWriter | None = None
+    writer_thread: threading.Thread | None = None
+    frame_queue: Queue[np.ndarray | None] = Queue(maxsize=128)
+    writer_error: list[Exception] = []
+    frame_count = 0
+    animator = _LivePortraitBatchAnimator()
+
+    def writer_worker() -> None:
+        nonlocal writer
+        try:
+            while True:
+                frame = frame_queue.get()
+                if frame is None:  # Sentinel value to stop
+                    break
+                if writer:
+                    writer.write(frame)
+                frame_queue.task_done()
+        except Exception as e:
+            logger.error(f"Video writer thread failed: {e}", exc_info=True)
+            writer_error.append(e)
+
+    try:
+        for wav_batch in _wav2lip_iter_batches(audio_path):
+            # Check if the writer thread has crashed
+            if writer_error:
+                raise writer_error[0]
+
+            lp_batch = animator.animate_batch(wav_batch)
+            if not lp_batch:
+                continue
+
+            # Initialize writer and start thread on the first batch
+            if writer is None:
+                h, w = lp_batch[0].shape[:2]
+                writer = cv2.VideoWriter(wfp, _get_mp4v_fourcc(), 25.0, (w, h))
+                if not writer.isOpened():
+                    raise RuntimeError(f"Failed to open video writer for {wfp}")
+
+                writer_thread = threading.Thread(target=writer_worker, daemon=True)
+                writer_thread.start()
+
+            for frame in lp_batch:
+                # LivePortrait outputs RGB, OpenCV VideoWriter expects BGR
+                frame_bgr = frame[..., ::-1]
+                frame_queue.put(frame_bgr)
+                frame_count += 1
+    finally:
+        # This block ensures cleanup happens even if the `try` block fails
+        if writer_thread and writer_thread.is_alive():
+            frame_queue.put(None)  # Send sentinel to stop the thread
+            writer_thread.join(timeout=10)  # Wait for the thread to finish
+            if writer_thread.is_alive():
+                logger.warning("Writer thread did not terminate gracefully.")
+
+        if writer:
+            writer.release()
+            logger.info("[Pipeline] Video writer released.")
+
+    if writer_error:
+        raise RuntimeError(f"Video generation failed due to writer error: {writer_error[0]}")
+    if frame_count == 0:
+        raise RuntimeError("Streaming pipeline produced 0 frames")
+    return frame_count
+
+
+# ═══════════════════════════════════════════════════════════════════
+# COMBINED PIPELINE
+# ═══════════════════════════════════════════════════════════════════
+
+def _run_combined_pipeline(audio_path: str, output_dir: str, job_id: str) -> str:
+    """
+    Full pipeline (synchronous, runs in executor thread):
+      1. Wav2Lip: avatar + audio -> lip-synced BGR frames
+      2. LivePortrait: lip-synced frames -> HQ animated frames
+      3. Encode -> MP4 with audio
+    """
+    logger.info(f"[Pipeline] Starting job {job_id}")
+
+    wfp = os.path.join(output_dir, f"avatar_{job_id}.mp4")
+    frame_count = 0
+    try:
+        logger.info("[Pipeline] Streaming mode enabled: audio batch division active")
+        frame_count = _run_streaming_pipeline(audio_path, wfp)
+    except Exception as e:
+        logger.warning(f"[Pipeline] Streaming mode failed, falling back to sequential path: {e}")
+        wav2lip_frames = _wav2lip_generate(audio_path)
+        lp_frames = _liveportrait_animate(wav2lip_frames)
+        images2video(lp_frames, wfp=wfp, fps=25)
+        frame_count = len(lp_frames)
+
+    logger.info(f"[LivePortrait] Animated {frame_count} frames")
+
+    # Add audio track
+    if os.path.exists(audio_path):
+        wfp_audio = os.path.join(output_dir, f"avatar_{job_id}_audio.mp4")
+        try:
+            add_audio_to_video(wfp, audio_path, wfp_audio)
+            os.replace(wfp_audio, wfp)
+        except Exception as e:
+            logger.warning(f"[Pipeline] Failed to mux audio: {e}")
+
+    logger.info(f"[Pipeline] Output: {wfp}")
+    return wfp
+
+
+def cleanup_old_outputs(max_keep: int = 20) -> None:
+    """Remove old output directories to save disk space."""
+    if not os.path.isdir(OUTPUTS_DIR):
+        return
+    dirs = sorted(
+        [d for d in os.listdir(OUTPUTS_DIR) if os.path.isdir(os.path.join(OUTPUTS_DIR, d))],
+        key=lambda d: os.path.getctime(os.path.join(OUTPUTS_DIR, d)),
+    )
+    while len(dirs) > max_keep:
+        old = dirs.pop(0)
+        shutil.rmtree(os.path.join(OUTPUTS_DIR, old), ignore_errors=True)
